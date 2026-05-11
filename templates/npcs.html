@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <h2>
+    NPCs
+    {% if active_campaign %}
+      <span class="campaign-context-badge">{{ active_campaign.name }}</span>
+    {% endif %}
+  </h2>
+  {% if active_campaign %}
+    <button hx-get="/npcs/new"
+            hx-target="#new-npc-slot"
+            hx-swap="innerHTML">+ New NPC</button>
+  {% endif %}
+</div>
+
+{% if not active_campaign %}
+  <div class="empty-state">
+    <p>No active campaign. <a href="/campaigns">Set one in Campaigns</a> to manage NPCs.</p>
+  </div>
+{% else %}
+
+  <div id="new-npc-slot"></div>
+
+  <div id="npc-grid">
+    {% for npc in npcs %}
+      {% set slug = npc._slug %}
+      {% include "partials/npc_card.html" %}
+    {% endfor %}
+    {% if not npcs %}
+      <p class="hint" style="padding:16px 0">No NPCs yet for this campaign. Click + New NPC to create one.</p>
+    {% endif %}
+  </div>
+
+{% endif %}
+
+<script>
+function previewVoice(voiceSelectId, textInputId, speakerInputId) {
+  const voice   = document.getElementById(voiceSelectId).value;
+  const text    = document.getElementById(textInputId).value || 'Greetings, traveller. What brings you here today?';
+  const speakerEl = speakerInputId ? document.getElementById(speakerInputId) : null;
+  const speaker = speakerEl && speakerEl.value !== '' ? parseInt(speakerEl.value) : null;
+  fetch('/api/npc/preview', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({voice, text, speaker}),
+  })
+  .then(r => { if (!r.ok) throw new Error(); return r.blob(); })
+  .then(blob => new Audio(URL.createObjectURL(blob)).play())
+  .catch(() => alert('Preview failed. Is the voice model downloaded?'));
+}
+</script>
+{% endblock %}

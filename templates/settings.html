@@ -1,0 +1,207 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <h2>Settings</h2>
+</div>
+
+<div class="campaign-layout">
+
+  <!-- Ollama API -->
+  <section class="card">
+    <h3>AI Model</h3>
+    <form hx-post="/api/settings/api" hx-target="#api-saved" hx-swap="innerHTML">
+      <div class="form-row">
+        <label>Ollama URL</label>
+        <input name="ollama_url" type="text" value="{{ ollama_url }}"
+               placeholder="http://192.168.1.x:11434">
+      </div>
+      <div class="form-row">
+        <label>Model</label>
+        <div style="flex:1;display:flex;flex-direction:column;gap:6px">
+          <div class="voice-row">
+            <input name="model" id="model-input" type="text" value="{{ model }}"
+                   placeholder="gemma2:2b" style="flex:1">
+            <button type="button" onclick="fetchModels()">Fetch Models</button>
+          </div>
+          <select id="model-select" style="display:none;width:100%"
+                  onchange="document.getElementById('model-input').value = this.value">
+          </select>
+          <p id="model-hint" class="hint" style="margin:0">Click Fetch Models to load available models from your Ollama server.</p>
+        </div>
+      </div>
+      <div class="form-row" style="align-items:center">
+        <button type="submit">Save</button>
+        <span id="api-saved" style="margin-left:10px"></span>
+      </div>
+    </form>
+  </section>
+
+  <!-- TTS -->
+  <section class="card">
+    <h3>Text-to-Speech</h3>
+
+    <div class="setting-row">
+      <div>
+        <label style="display:block;margin-bottom:2px">Streaming TTS</label>
+        <p class="hint" style="margin:0">NPC starts speaking before the full response is generated — reduces wait by 2–4s. Best for longer responses.</p>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;flex-shrink:0">
+        <label class="switch">
+          <input type="checkbox"
+                 id="streaming-toggle"
+                 {{ 'checked' if streaming_tts else '' }}
+                 hx-post="/api/settings/streaming_tts"
+                 hx-trigger="change"
+                 hx-vals="js:{enabled: document.getElementById('streaming-toggle').checked ? '1' : '0'}"
+                 hx-target="#streaming-saved"
+                 hx-swap="innerHTML">
+          <span class="slider round"></span>
+        </label>
+        <span id="streaming-saved"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Memory & Summarization -->
+  <section class="card">
+    <h3>Memory &amp; Summarization</h3>
+    <p class="hint">When conversation history exceeds the memory limit, older exchanges are compressed into a summary injected into the NPC's system prompt — giving NPCs long-term memory without growing the LLM context window.</p>
+
+    <form hx-post="/api/settings/memory" hx-target="#memory-saved" hx-swap="innerHTML">
+      <div class="setting-row">
+        <div>
+          <label style="display:block;margin-bottom:2px">Auto-Summarize</label>
+          <p class="hint" style="margin:0">Automatically compress old conversation history when the memory limit is reached. Uses the configured LLM.</p>
+        </div>
+        <label class="switch" style="flex-shrink:0">
+          <input type="checkbox" name="auto_summarize" value="1" {{ 'checked' if auto_summarize else '' }}>
+          <span class="slider round"></span>
+        </label>
+      </div>
+      <div class="form-row" style="margin-top:14px">
+        <label>Memory limit</label>
+        <div style="flex:1;display:flex;flex-direction:column;gap:4px">
+          <input name="memory_limit" type="number" min="10" max="200" value="{{ memory_limit }}" style="width:80px">
+          <p class="hint" style="margin:0">Total messages before summarization triggers. Default: 20.</p>
+        </div>
+      </div>
+      <div class="form-row">
+        <label>History window</label>
+        <div style="flex:1;display:flex;flex-direction:column;gap:4px">
+          <input name="history_window" type="number" min="4" max="50" value="{{ history_window }}" style="width:80px">
+          <p class="hint" style="margin:0">Recent messages always passed verbatim to the LLM. Default: 10.</p>
+        </div>
+      </div>
+      <div class="form-row" style="align-items:center">
+        <button type="submit">Save</button>
+        <span id="memory-saved" style="margin-left:10px"></span>
+      </div>
+    </form>
+  </section>
+
+  <!-- Danger Zone -->
+  <section class="card danger-card">
+    <h3>Danger Zone</h3>
+    <div class="setting-row">
+      <div>
+        <label style="display:block;margin-bottom:2px">Reset Database</label>
+        <p class="hint" style="margin:0">Permanently deletes all campaigns, NPCs, world entries, and conversation history. Settings (Ollama URL, model) are also cleared. This cannot be undone.</p>
+      </div>
+      <button type="button" class="btn-danger" onclick="showResetConfirm()">Reset</button>
+    </div>
+
+    <div id="reset-confirm" style="display:none;margin-top:16px;padding:14px;background:rgba(192,57,43,.08);border:1px solid #c0392b;border-radius:6px">
+      <p style="margin:0 0 6px;color:#c0392b;font-weight:600">⚠ This will permanently delete everything.</p>
+      <p style="margin:0 0 12px">Type <strong>RESET</strong> to unlock the button:</p>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <input type="text" id="reset-input" placeholder="RESET" oninput="checkReset()"
+               style="flex:1;min-width:120px">
+        <button type="button" id="reset-go" class="btn-danger" disabled
+                hx-post="/api/reset-db" hx-target="#reset-result" hx-swap="innerHTML"
+                onclick="hideResetConfirm()">Delete Everything</button>
+        <button type="button" onclick="hideResetConfirm()"
+                style="background:transparent;border:1px solid var(--border,#333);color:var(--text)">Cancel</button>
+      </div>
+      <span id="reset-result" style="display:block;margin-top:8px"></span>
+    </div>
+  </section>
+
+  <!-- Backup & Restore -->
+  <section class="card">
+    <h3>Backup &amp; Restore</h3>
+
+    <div class="setting-row">
+      <div>
+        <label style="display:block;margin-bottom:2px">Export</label>
+        <p class="hint" style="margin:0">Download all campaigns, NPCs, and settings as a JSON file.</p>
+      </div>
+      <a href="/api/export" class="btn" download>Export</a>
+    </div>
+
+    <div style="margin-top:16px">
+      <label style="display:block;margin-bottom:4px">Import</label>
+      <p class="hint" style="margin:0 0 10px">Restore from a previously exported file. Existing campaigns and NPCs with matching slugs will be overwritten.</p>
+      <form hx-post="/api/import"
+            hx-target="#import-result"
+            hx-swap="innerHTML"
+            hx-encoding="multipart/form-data"
+            style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <input type="file" name="file" accept=".json" required style="flex:1;min-width:180px">
+        <button type="submit">Import</button>
+      </form>
+      <span id="import-result" style="display:block;margin-top:8px"></span>
+    </div>
+  </section>
+
+</div>
+
+<script>
+function showResetConfirm() {
+  document.getElementById('reset-confirm').style.display = 'block';
+  document.getElementById('reset-input').value = '';
+  document.getElementById('reset-go').disabled = true;
+  document.getElementById('reset-input').focus();
+}
+
+function hideResetConfirm() {
+  document.getElementById('reset-confirm').style.display = 'none';
+}
+
+function checkReset() {
+  document.getElementById('reset-go').disabled =
+    document.getElementById('reset-input').value.trim() !== 'RESET';
+}
+
+function fetchModels() {
+  const btn = document.querySelector('button[onclick="fetchModels()"]');
+  btn.textContent = 'Fetching...';
+  btn.disabled = true;
+  fetch('/api/ollama/models')
+    .then(r => {
+      if (!r.ok) throw new Error('Could not reach Ollama');
+      return r.json();
+    })
+    .then(data => {
+      const sel = document.getElementById('model-select');
+      const hint = document.getElementById('model-hint');
+      if (data.models.length === 0) {
+        hint.textContent = 'Connected but no models are pulled yet. Run: ollama pull <model>';
+        return;
+      }
+      const current = document.getElementById('model-input').value;
+      sel.innerHTML = data.models
+        .map(m => `<option value="${m}"${m === current ? ' selected' : ''}>${m}</option>`)
+        .join('');
+      sel.style.display = 'block';
+      hint.textContent = `${data.models.length} model(s) found — select one above or type a name manually.`;
+      // If current value isn't in the list, switch to first model
+      if (!data.models.includes(current) && data.models.length > 0) {
+        document.getElementById('model-input').value = data.models[0];
+        sel.value = data.models[0];
+      }
+    })
+    .catch(err => alert('Could not reach Ollama. Check the URL in Settings.\n\n' + err))
+    .finally(() => { btn.textContent = 'Fetch Models'; btn.disabled = false; });
+}
+</script>
+{% endblock %}

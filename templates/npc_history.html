@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <a href="/npcs" class="back-link">← NPCs</a>
+    <h2>{{ npc.name }} — Memory</h2>
+  </div>
+  {% if messages %}
+  <button class="btn-danger"
+          hx-delete="/api/npcs/{{ slug }}/history"
+          hx-confirm="Clear all of {{ npc.name }}'s memories? This cannot be undone.">
+    Clear All Memory
+  </button>
+  {% endif %}
+</div>
+
+{% if summary %}
+<div class="card" style="margin-bottom:16px;border-left:3px solid var(--accent,#7b5ea7)">
+  <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px">
+    <h3 style="margin:0;font-size:.9rem;color:var(--accent,#7b5ea7)">Memory Summary</h3>
+    <span class="hint" style="margin:0">covers {{ after_id }} message{{ 's' if after_id != 1 else '' }} &middot; {{ summary.created_at[:10] if summary.created_at else '' }}</span>
+  </div>
+  <p style="margin:0;white-space:pre-wrap">{{ summary.summary }}</p>
+</div>
+{% endif %}
+
+{% if messages %}
+<div class="history-list">
+  {% for msg in messages %}
+  <div class="history-msg {{ msg.role }}{% if msg.id is defined and msg.id <= after_id %} summarized{% endif %}">
+    <div class="history-meta">
+      <span class="history-role">{{ 'Player' if msg.role == 'user' else npc.name }}</span>
+      <span class="history-time">{{ msg.timestamp[:16].replace('T', ' ') if msg.timestamp else '' }}</span>
+    </div>
+    <div class="history-content">{{ msg.content }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty-state">
+  <p>No conversation history yet for {{ npc.name }}.</p>
+  <p><a href="/npcs">← Back to NPCs</a></p>
+</div>
+{% endif %}
+{% endblock %}

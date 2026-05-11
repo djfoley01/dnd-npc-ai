@@ -1,0 +1,83 @@
+{% if is_running %}
+<div id="session-controls" class="controls-running">
+  <div class="running-badge">● {{ active_npc }} is active</div>
+  {% if active_campaign_name %}
+    <div class="campaign-context-badge" style="margin-bottom:8px">{{ active_campaign_name }}</div>
+  {% endif %}
+
+  <!-- Mode toggle -->
+  <div class="control-group">
+    <label>Input Mode</label>
+    <div class="toggle-pills">
+      <button class="{{ 'pill-active' if not ptt_mode else '' }}"
+              hx-post="/api/session/mode"
+              hx-vals='{"mode": "auto"}'
+              hx-target="#session-controls"
+              hx-swap="outerHTML">Auto</button>
+      <button class="{{ 'pill-active' if ptt_mode else '' }}"
+              hx-post="/api/session/mode"
+              hx-vals='{"mode": "ptt"}'
+              hx-target="#session-controls"
+              hx-swap="outerHTML">Push-to-Talk</button>
+    </div>
+  </div>
+
+  <!-- PTT button (only in PTT mode) -->
+  {% if ptt_mode %}
+  <div class="ptt-area">
+    <button id="ptt-btn" class="ptt-button"
+            onmousedown="pttStart()" onmouseup="pttStop()"
+            ontouchstart="pttStart(event)" ontouchend="pttStop(event)">
+      🎤 Hold to Talk
+    </button>
+    <p class="hint" style="text-align:center;margin-top:6px">Or hold <kbd>Space</kbd></p>
+  </div>
+  {% endif %}
+
+  <!-- Mood selector -->
+  <div class="control-group">
+    <label>NPC Mood</label>
+    <select name="mood"
+            hx-post="/api/session/mood"
+            hx-target="#session-controls"
+            hx-swap="outerHTML"
+            hx-trigger="change">
+      {% for m in ['neutral','friendly','suspicious','hostile','frightened','drunk','grieving','excited'] %}
+        <option value="{{ m }}" {{ 'selected' if mood == m else '' }}>{{ m | capitalize }}</option>
+      {% endfor %}
+    </select>
+  </div>
+
+  <button class="btn-danger"
+          hx-post="/api/session/stop"
+          hx-target="#session-controls"
+          hx-swap="outerHTML">Stop Session</button>
+</div>
+
+{% else %}
+<div id="session-controls" class="controls-stopped">
+  <h3>Start Session</h3>
+  {% if active_campaign_name %}
+    <p class="hint" style="margin-bottom:8px">Campaign: <strong>{{ active_campaign_name }}</strong>
+      &nbsp;<a href="/campaigns/{{ active_campaign_slug }}" style="font-size:.8rem">Edit</a></p>
+  {% else %}
+    <p class="hint"><a href="/campaigns">Set an active campaign →</a></p>
+  {% endif %}
+
+  {% if npc_names %}
+    <form hx-post="/api/session/start"
+          hx-target="#session-controls"
+          hx-swap="outerHTML">
+      <label>NPC</label>
+      <select name="npc_name">
+        {% for name in npc_names %}
+          <option value="{{ name }}">{{ name }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit">Start</button>
+    </form>
+  {% else %}
+    <p class="hint"><a href="/npcs">Add NPCs to this campaign →</a></p>
+  {% endif %}
+</div>
+{% endif %}

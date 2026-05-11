@@ -1,0 +1,12 @@
+<tr id="world-{{ entry.id }}">
+  <td><span class="category-badge cat-{{ entry.category }}">{{ entry.category }}</span></td>
+  <td>{{ entry.name }}</td>
+  <td>{{ entry.description }}</td>
+  <td>
+    <button class="btn-danger btn-sm"
+            hx-delete="/api/campaign/world/{{ entry.id }}"
+            hx-target="#world-{{ entry.id }}"
+            hx-swap="outerHTML"
+            hx-confirm="Remove '{{ entry.name }}'?">✕</button>
+  </td>
+</tr>

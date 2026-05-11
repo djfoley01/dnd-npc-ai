@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <a href="/campaigns" class="btn-link" style="font-size:.875rem;flex-shrink:0">← Campaigns</a>
+  <h2 style="margin:0">
+    {{ campaign.name }}
+    {% if is_active %}<span class="active-badge" style="font-size:.7rem;vertical-align:middle;margin-left:8px">Active</span>{% endif %}
+  </h2>
+  {% if not is_active %}
+    <form action="/api/campaigns/{{ campaign.slug }}/activate" method="POST" style="margin-left:auto;flex-shrink:0"
+          hx-post="/api/campaigns/{{ campaign.slug }}/activate" hx-swap="none">
+      <button type="submit">Set as Active</button>
+    </form>
+  {% endif %}
+</div>
+
+<div class="campaign-layout">
+
+  <!-- Name -->
+  <section class="card">
+    <h3>Campaign Name</h3>
+    <form hx-post="/api/campaigns/{{ campaign.slug }}/rename"
+          hx-target="#rename-saved" hx-swap="innerHTML">
+      <div class="form-row">
+        <input name="name" type="text" value="{{ campaign.name }}" required style="flex:1">
+        <button type="submit">Rename</button>
+        <span id="rename-saved"></span>
+      </div>
+    </form>
+  </section>
+
+  <!-- Global context -->
+  <section class="card">
+    <h3>Global Context</h3>
+    <p class="hint">Injected into every NPC's system prompt. Describe the world, current quest, tone, factions, etc.</p>
+    <form hx-post="/api/campaigns/{{ campaign.slug }}/context"
+          hx-target="#context-saved"
+          hx-swap="innerHTML">
+      <textarea name="context" rows="10"
+                placeholder="The kingdom of Valdris is under threat from a rising necromancer in the north..."
+                hx-post="/api/campaigns/{{ campaign.slug }}/context"
+                hx-target="#context-saved"
+                hx-swap="innerHTML"
+                hx-trigger="blur delay:500ms"
+                hx-include="closest form">{{ campaign.context }}</textarea>
+      <div class="form-row">
+        <button type="submit">Save</button>
+        <span id="context-saved"></span>
+      </div>
+    </form>
+  </section>
+
+  <!-- World knowledge -->
+  <section class="card">
+    <h3>World Knowledge</h3>
+    <p class="hint">Specific facts NPCs can reference — locations, items, people. NPCs use this to give accurate directions and information.</p>
+
+    <table id="world-table">
+      <thead>
+        <tr><th>Category</th><th>Name</th><th>Description</th><th></th></tr>
+      </thead>
+      <tbody id="world-table-body">
+        {% for entry in world_entries %}
+          {% include "partials/world_entry_row.html" %}
+        {% endfor %}
+      </tbody>
+      <tfoot>
+        <tr id="add-entry-row">
+          <td><select name="category">
+            <option value="place">Place</option>
+            <option value="person">Person</option>
+            <option value="item">Item</option>
+            <option value="faction">Faction</option>
+            <option value="lore">Lore</option>
+          </select></td>
+          <td><input name="name" type="text" placeholder="Name" required style="width:100%"></td>
+          <td><input name="description" type="text" placeholder="Description" required style="width:100%"></td>
+          <td><button type="button"
+                      hx-post="/api/campaigns/{{ campaign.slug }}/world"
+                      hx-target="#world-table-body"
+                      hx-swap="beforeend"
+                      hx-include="#add-entry-row"
+                      hx-on::after-request="document.querySelectorAll('#add-entry-row input').forEach(i=>i.value='')">+ Add</button></td>
+        </tr>
+      </tfoot>
+    </table>
+  </section>
+
+</div>
+{% endblock %}

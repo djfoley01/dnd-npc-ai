@@ -1,0 +1,23 @@
+<div class="card campaign-card" id="campaign-{{ campaign.slug }}">
+  <div class="campaign-card-header">
+    <strong>{{ campaign.name }}</strong>
+    {% if is_active %}<span class="active-badge">Active</span>{% endif %}
+  </div>
+  <p class="campaign-card-meta">
+    {{ campaign.npc_count }} NPC{{ '' if campaign.npc_count == 1 else 's' }}
+    &middot;
+    {{ campaign.world_count }} world entr{{ 'y' if campaign.world_count == 1 else 'ies' }}
+  </p>
+  <div class="btn-row">
+    {% if not is_active %}
+      <button hx-post="/api/campaigns/{{ campaign.slug }}/activate"
+              hx-swap="none">Set Active</button>
+    {% endif %}
+    <a href="/campaigns/{{ campaign.slug }}" class="btn-link">Edit</a>
+    <button class="btn-danger btn-sm"
+            hx-delete="/api/campaigns/{{ campaign.slug }}"
+            hx-target="#campaign-{{ campaign.slug }}"
+            hx-swap="outerHTML"
+            hx-confirm="Delete '{{ campaign.name }}' and all its world entries?">Delete</button>
+  </div>
+</div>

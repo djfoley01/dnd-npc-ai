@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header">
+  <h2>Campaigns</h2>
+</div>
+
+<div class="campaigns-page">
+
+  <section class="card new-campaign-card">
+    <h3>New Campaign</h3>
+    <form action="/api/campaigns" method="POST">
+      <div class="form-row">
+        <input name="name" type="text" placeholder="Campaign name" required style="flex:1">
+        <button type="submit">Create</button>
+      </div>
+    </form>
+  </section>
+
+  <div id="campaign-grid" class="campaign-grid">
+    {% for campaign in campaigns %}
+      {% set is_active = (campaign.slug == active_slug) %}
+      {% include "partials/campaign_card.html" %}
+    {% endfor %}
+  </div>
+
+</div>
+{% endblock %}

@@ -1,0 +1,66 @@
+{% set slug = npc._slug if npc and npc._slug is defined else '' %}
+{% set outer_id = 'npc-' + slug if slug else 'new-npc-form' %}
+{% set voice_id = 'voice-sel-' + (slug if slug else 'new') %}
+{% set speaker_id = 'speaker-inp-' + (slug if slug else 'new') %}
+{% set greeting_id = 'greeting-inp-' + (slug if slug else 'new') %}
+
+<div class="npc-form-card" id="{{ outer_id }}">
+  <h3>{{ 'Edit ' + npc.name if npc else 'New NPC' }}</h3>
+  <form {% if slug %}
+        hx-put="/api/npcs/{{ slug }}"
+        hx-target="#npc-{{ slug }}"
+        hx-swap="outerHTML"
+        {% else %}
+        action="/api/npcs"
+        method="post"
+        {% endif %}>
+
+    <div class="form-row">
+      <label>Name</label>
+      <input name="name" type="text" value="{{ npc.name if npc else '' }}" required placeholder="Gareth the Innkeeper">
+    </div>
+
+    <div class="form-row">
+      <label>Voice</label>
+      <div class="voice-row">
+        <select name="voice" id="{{ voice_id }}">
+          {% for v in voices %}
+            <option value="{{ v }}" {{ 'selected' if npc and ('voices/' + v + '.onnx') == npc.voice else '' }}>{{ v }}</option>
+          {% endfor %}
+        </select>
+        <input name="speaker" id="{{ speaker_id }}" type="number" min="0"
+               placeholder="Speaker #"
+               value="{{ npc.speaker if npc and npc.speaker is defined else '' }}"
+               style="width:100px;flex-shrink:0"
+               title="Speaker index for multi-speaker voices (e.g. vctk, libritts). Leave blank for single-speaker voices.">
+        <button type="button" onclick="previewVoice('{{ voice_id }}', '{{ greeting_id }}', '{{ speaker_id }}')">▶ Preview</button>
+      </div>
+      <p class="hint" style="margin-top:4px">Speaker # only needed for multi-speaker voices (vctk, libritts, arctic). Try 0, 1, 2… to find a character voice.</p>
+    </div>
+
+    <div class="form-row">
+      <label>Greeting <span style="color:var(--muted);font-weight:400">(used for voice preview)</span></label>
+      <input name="greeting" id="{{ greeting_id }}" type="text"
+             value="{{ npc.greeting if npc else '' }}"
+             required placeholder="Aye, what do ye want?">
+    </div>
+
+    <div class="form-row">
+      <label>System Prompt</label>
+      <textarea name="system_prompt" rows="7" required
+                placeholder="You are ..., a ... in the town of .... You speak in a ... manner. Keep responses to 1-2 sentences.">{{ npc.system_prompt if npc else '' }}</textarea>
+    </div>
+
+    <div class="form-actions">
+      <button type="submit">{{ 'Save Changes' if npc else 'Create NPC' }}</button>
+      {% if slug %}
+        <button type="button"
+                hx-get="/npcs/{{ slug }}/card"
+                hx-target="#npc-{{ slug }}"
+                hx-swap="outerHTML">Cancel</button>
+      {% else %}
+        <button type="button" onclick="document.getElementById('new-npc-form').remove()">Cancel</button>
+      {% endif %}
+    </div>
+  </form>
+</div>

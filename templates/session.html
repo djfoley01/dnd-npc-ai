@@ -1,0 +1,153 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="session-layout">
+
+  <!-- Left panel: controls -->
+  <aside class="session-sidebar">
+    {% include "partials/session_controls.html" %}
+
+    <div class="inject-panel">
+      <h3>DM Inject</h3>
+      <p class="hint">Send a private note mid-conversation. The NPC incorporates it naturally.</p>
+      <textarea id="inject-text" placeholder="e.g. You recognise this person as the mayor's nephew." rows="4"></textarea>
+      <button id="inject-btn" onclick="sendInject()">Send to NPC</button>
+      <p class="hint" style="margin-top:4px">Ctrl+Enter to send</p>
+    </div>
+  </aside>
+
+  <!-- Right panel: transcript -->
+  <section class="transcript-panel">
+    <div class="transcript-header">
+      <span>Conversation</span>
+      {% if active_campaign_name %}
+        <span class="campaign-context-badge">{{ active_campaign_name }}</span>
+      {% endif %}
+      <span id="status-indicator" class="status-badge"></span>
+    </div>
+    <div id="transcript"></div>
+  </section>
+
+</div>
+
+<script>
+  let activeNpc = {{ active_npc | tojson }};
+
+  const transcript = document.getElementById('transcript');
+  const statusEl   = document.getElementById('status-indicator');
+
+  let ws, wsRetryDelay = 1000, _wsScheduled = false;
+
+  function connectWs() {
+    _wsScheduled = false;
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${proto}//${location.host}/ws`);
+    ws.onopen = () => { wsRetryDelay = 1000; };
+    ws.onclose = () => {
+      // Guard: browser can fire onclose multiple times; only schedule one reconnect
+      if (!_wsScheduled) {
+        _wsScheduled = true;
+        setTimeout(() => { wsRetryDelay = Math.min(wsRetryDelay * 2, 30000); connectWs(); }, wsRetryDelay);
+      }
+    };
+    // No onerror handler — browser fires onclose after any error anyway.
+    // Handling both causes double-scheduling and floods the server with retries.
+    ws.onmessage = onMessage;
+  }
+
+  connectWs();
+
+  const STATUS_LABELS = {
+    listening:       '🎤 Listening...',
+    recording:       '🔴 Recording...',
+    transcribing:    '🔄 Transcribing...',
+    thinking:        '💭 Thinking...',
+    loading:         '⏳ Loading NPC...',
+    loading_whisper: '⏳ Loading Whisper...',
+    ready:           '✓ Ready',
+    ptt_ready:       '⬜ Press SPACE or button to talk',
+  };
+
+  function onMessage(e) {
+    const msg = JSON.parse(e.data);
+
+    if (msg.type === 'init') {
+      if (msg.active_npc) activeNpc = msg.active_npc;
+      return;
+    }
+
+    if (msg.type === 'started') {
+      activeNpc = msg.data;
+      return;
+    }
+
+    if (msg.type === 'status') {
+      statusEl.textContent = STATUS_LABELS[msg.data] || msg.data;
+      const activeStates = ['ready', 'listening', 'ptt_ready'];
+      statusEl.className = 'status-badge' + (activeStates.includes(msg.data) ? ' active' : '');
+      if (msg.data === 'recording') statusEl.className = 'status-badge recording';
+      return;
+    }
+
+    const row = document.createElement('div');
+    row.className = `message ${msg.type}`;
+    const labels = { player: 'Player', npc: activeNpc || 'NPC', dm: 'DM Note', error: 'Error' };
+    row.innerHTML = `<span class="msg-label">${esc(labels[msg.type] || msg.type)}</span><span class="msg-text">${esc(msg.data)}</span>`;
+    transcript.appendChild(row);
+    transcript.scrollTop = transcript.scrollHeight;
+  }
+
+  function esc(s) {
+    return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+
+  // ── DM Inject ──────────────────────────────────────────────────────────────
+  function sendInject() {
+    const text = document.getElementById('inject-text').value.trim();
+    if (!text) return;
+    fetch('/api/session/inject', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({message: text}),
+    });
+    document.getElementById('inject-text').value = '';
+  }
+
+  document.getElementById('inject-text').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.ctrlKey) sendInject();
+  });
+
+  // ── Push-to-Talk ───────────────────────────────────────────────────────────
+  let pttActive = false;
+
+  function pttStart(e) {
+    if (e) e.preventDefault();
+    if (pttActive) return;
+    pttActive = true;
+    const btn = document.getElementById('ptt-btn');
+    if (btn) { btn.classList.add('recording'); btn.textContent = '🔴 Recording...'; }
+    fetch('/api/session/ptt/start', {method: 'POST'});
+  }
+
+  function pttStop(e) {
+    if (e) e.preventDefault();
+    if (!pttActive) return;
+    pttActive = false;
+    const btn = document.getElementById('ptt-btn');
+    if (btn) { btn.classList.remove('recording'); btn.textContent = '🎤 Hold to Talk'; }
+    fetch('/api/session/ptt/stop', {method: 'POST'});
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' && !e.repeat && !e.target.matches('textarea,input,select,button')) {
+      e.preventDefault();
+      pttStart();
+    }
+  });
+  document.addEventListener('keyup', (e) => {
+    if (e.code === 'Space' && !e.target.matches('textarea,input,select,button')) {
+      e.preventDefault();
+      pttStop();
+    }
+  });
+</script>
+{% endblock %}

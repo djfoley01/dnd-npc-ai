@@ -1,0 +1,35 @@
+{% set slug = npc._slug if npc._slug is defined else npc.name | lower | replace(' ', '_') %}
+<div class="npc-card" id="npc-{{ slug }}">
+  <div class="npc-card-header">
+    <h3>{{ npc.name }}</h3>
+    <span class="voice-badge">{{ npc.voice | replace('voices/', '') | replace('.onnx', '') }}{% if npc.speaker is defined %} #{{ npc.speaker }}{% endif %}</span>
+  </div>
+  <p class="greeting-preview">"{{ npc.greeting }}"</p>
+  <p class="prompt-preview">{{ npc.system_prompt[:120] }}{% if npc.system_prompt | length > 120 %}...{% endif %}</p>
+  <div class="card-actions">
+    <button hx-get="/npcs/{{ slug }}/edit"
+            hx-target="#npc-{{ slug }}"
+            hx-swap="outerHTML">Edit</button>
+    <a class="btn-link" href="/npcs/{{ slug }}/history">History</a>
+    <button class="btn-danger"
+            hx-delete="/api/npcs/{{ slug }}"
+            hx-target="#npc-{{ slug }}"
+            hx-swap="outerHTML"
+            hx-confirm="Delete {{ npc.name }}? This cannot be undone.">Delete</button>
+  </div>
+  {% if other_campaigns %}
+  <div class="copy-npc-row">
+    <form hx-post="/api/npcs/{{ slug }}/copy"
+          hx-target="#copy-result-{{ slug }}"
+          hx-swap="innerHTML">
+      <select name="campaign_slug" class="copy-select">
+        {% for c in other_campaigns %}
+          <option value="{{ c.slug }}">{{ c.name }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="btn-sm">Copy to →</button>
+    </form>
+    <span id="copy-result-{{ slug }}"></span>
+  </div>
+  {% endif %}
+</div>

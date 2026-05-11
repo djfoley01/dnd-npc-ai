@@ -1,0 +1,38 @@
+# Python
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Environment
+.env
+.env.*
+
+# Database
+memory/conversations.db
+memory/*.db
+
+# Voice models (large binary files — download via setup_models.py)
+voices/*.onnx
+voices/*.onnx.json
+
+# NPC profiles (user data — back up separately)
+npc_profiles/
+
+# Audio temp files
+*.wav
+test.wav
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Logs
+*.log

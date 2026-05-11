@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""
+D&D NPC AI Pipeline
+Connects Whisper STT -> Ollama LLM -> Piper TTS into a voice conversation loop.
+"""
+
+import io
+import json
+import os
+import platform
+import queue as _queue
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import wave
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import requests
+import sounddevice as sd
+from faster_whisper import WhisperModel
+
+# ─── Configuration ─────────────────────────────────────────────────────────────
+
+OLLAMA_URL    = os.environ.get("OLLAMA_URL", "http://192.168.68.71:11434")
+MODEL         = os.environ.get("OLLAMA_MODEL", "gemma2:2b")
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base")
+
+SAMPLE_RATE           = 16000
+SILENCE_THRESHOLD     = 0.02   # Raise if mic picks up too much background noise
+SILENCE_DURATION      = 1.5    # Seconds of silence before stopping recording
+MAX_RECORDING_SECONDS = 30     # Safety cap on recording length
+
+# Use absolute paths so the server works regardless of CWD
+_BASE            = Path(__file__).parent
+NPC_PROFILES_DIR = _BASE / "npc_profiles"
+VOICES_DIR       = _BASE / "voices"
+MEMORY_DB        = _BASE / "memory" / "conversations.db"
+
+# ─── Audio Recording ───────────────────────────────────────────────────────────
+
+def record_ptt(ptt_stop, stop_event=None):
+    """Record until ptt_stop event is set (push-to-talk mode)."""
+    chunks = []
+    chunk_size = int(SAMPLE_RATE * 0.1)
+    max_chunks = int(MAX_RECORDING_SECONDS / 0.1)
+
+    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32") as stream:
+        for _ in range(max_chunks):
+            if (stop_event and stop_event.is_set()) or ptt_stop.is_set():
+                break
+            chunk, _ = stream.read(chunk_size)
+            chunks.append(chunk)
+
+    if not chunks:
+        return None
+    return np.concatenate(chunks).flatten()
+
+
+def record_until_silence(stop_event=None):
+    """Record from mic until the speaker stops talking."""
+    chunks            = []
+    silent_chunks     = 0
+    speaking_started  = False
+    chunk_size        = int(SAMPLE_RATE * 0.1)
+    silence_needed    = int(SILENCE_DURATION / 0.1)
+    max_chunks        = int(MAX_RECORDING_SECONDS / 0.1)
+
+    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32") as stream:
+        for _ in range(max_chunks):
+            if stop_event and stop_event.is_set():
+                return None
+            chunk, _ = stream.read(chunk_size)
+            rms = np.sqrt(np.mean(chunk ** 2))
+
+            if rms > SILENCE_THRESHOLD:
+                speaking_started = True
+                silent_chunks    = 0
+                chunks.append(chunk)
+            elif speaking_started:
+                chunks.append(chunk)
+                silent_chunks += 1
+                if silent_chunks >= silence_needed:
+                    break
+
+    if not chunks:
+        return None
+
+    return np.concatenate(chunks).flatten()
+
+
+# ─── Text to Speech ────────────────────────────────────────────────────────────
+
+PLAYBACK_LEAD_SILENCE_MS = 150  # Prevents audio device wake-up from clipping the first word
+
+
+def _prepend_silence(wav_path, ms):
+    """Prepend ms milliseconds of silence to a WAV file in-place."""
+    with wave.open(wav_path, "rb") as w:
+        params = w.getparams()
+        frames = w.readframes(w.getnframes())
+
+    silence_frames = int(params.framerate * ms / 1000)
+    silence = b"\x00" * (silence_frames * params.nchannels * params.sampwidth)
+
+    with wave.open(wav_path, "wb") as w:
+        w.setparams(params)
+        w.writeframes(silence + frames)
+
+
+def speak(text, voice_model, speaker=None):
+    """Convert text to speech using Piper and play it."""
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        tmp_path = f.name
+
+    try:
+        cmd = [sys.executable, "-m", "piper", "--model", voice_model, "--output_file", tmp_path]
+        if speaker is not None:
+            cmd += ["--speaker", str(speaker)]
+        result = subprocess.run(cmd, input=text.encode(), capture_output=True)
+        if result.returncode != 0:
+            return  # Piper failed; skip playback silently
+
+        _prepend_silence(tmp_path, PLAYBACK_LEAD_SILENCE_MS)
+
+        player = "afplay" if platform.system() == "Darwin" else "aplay"
+        subprocess.run([player, tmp_path], capture_output=True)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+# ─── Streaming TTS ────────────────────────────────────────────────────────────
+
+_SENT_SPLIT = re.compile(r'(?<=[.!?])\s+')
+
+
+def _extract_sentences(text: str) -> tuple[list[str], str]:
+    """Split text into complete sentences and a trailing remainder."""
+    parts = _SENT_SPLIT.split(text)
+    if len(parts) <= 1:
+        return [], text
+    return [p.strip() for p in parts[:-1] if p.strip()], parts[-1]
+
+
+def _generate_wav_bytes(text: str, voice_model: str, speaker=None, silence_ms: int = 0) -> bytes | None:
+    """Run Piper on a single sentence, return WAV bytes."""
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        tmp = f.name
+    try:
+        cmd = [sys.executable, "-m", "piper", "--model", voice_model, "--output_file", tmp]
+        if speaker is not None:
+            cmd += ["--speaker", str(speaker)]
+        result = subprocess.run(cmd, input=text.encode(), capture_output=True)
+        if result.returncode != 0:
+            return None
+        if silence_ms > 0:
+            _prepend_silence(tmp, silence_ms)
+        with open(tmp, "rb") as f:
+            return f.read()
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _play_wav_bytes(wav_bytes: bytes):
+    """Play WAV bytes directly via sounddevice (no subprocess, cross-platform)."""
+    with wave.open(io.BytesIO(wav_bytes), "rb") as w:
+        rate = w.getframerate()
+        n_ch = w.getnchannels()
+        raw = w.readframes(w.getnframes())
+    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if n_ch > 1:
+        samples = samples.reshape(-1, n_ch)
+    sd.play(samples, samplerate=rate, blocking=True)
+
+
+def ask_npc_streaming(system_prompt: str, history: list, user_message: str,
+                      ollama_url=None, model=None):
+    """Call Ollama with stream=True, yield text tokens as they arrive."""
+    messages = [{"role": "system", "content": system_prompt}]
+    messages.extend(history)
+    messages.append({"role": "user", "content": user_message})
+    with requests.post(
+        f"{ollama_url or OLLAMA_URL}/api/chat",
+        json={"model": model or MODEL, "stream": True, "messages": messages},
+        stream=True,
+        timeout=60,
+    ) as resp:
+        resp.raise_for_status()
+        for line in resp.iter_lines():
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if data.get("done"):
+                break
+            token = data.get("message", {}).get("content", "")
+            if token:
+                yield token
+
+
+def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None) -> str:
+    """Play TTS sentence-by-sentence while tokens stream in.
+
+    Producer thread accumulates tokens → sentences → WAV bytes and puts them in a
+    queue. Main thread plays each WAV as soon as it arrives, so audio starts before
+    the full response is generated. Returns the complete response text.
+    """
+    play_q: _queue.Queue = _queue.Queue(maxsize=3)
+    all_tokens: list[str] = []
+
+    def producer():
+        try:
+            buffer = ""
+            first = True
+            for token in token_gen:
+                all_tokens.append(token)
+                buffer += token
+                sentences, buffer = _extract_sentences(buffer)
+                for sentence in sentences:
+                    wav = _generate_wav_bytes(
+                        sentence, voice, speaker,
+                        silence_ms=PLAYBACK_LEAD_SILENCE_MS if first else 0,
+                    )
+                    if wav:
+                        play_q.put((wav, sentence))
+                        first = False
+            if buffer.strip():
+                wav = _generate_wav_bytes(
+                    buffer.strip(), voice, speaker,
+                    silence_ms=PLAYBACK_LEAD_SILENCE_MS if first else 0,
+                )
+                if wav:
+                    play_q.put((wav, buffer.strip()))
+        except Exception:
+            pass
+        finally:
+            play_q.put(None)  # always signal consumer to stop
+
+    prod = threading.Thread(target=producer, daemon=True)
+    prod.start()
+
+    while True:
+        item = play_q.get()
+        if item is None:
+            break
+        wav, sentence = item
+        if on_sentence:
+            on_sentence(sentence)
+        _play_wav_bytes(wav)
+
+    prod.join()
+    return "".join(all_tokens)
+
+
+# ─── Memory (SQLite) ───────────────────────────────────────────────────────────
+
+def init_db():
+    """Create the database and messages table if they don't exist."""
+    MEMORY_DB.parent.mkdir(exist_ok=True)
+    conn = sqlite3.connect(MEMORY_DB)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            npc_name     TEXT,
+            role         TEXT,
+            content      TEXT,
+            timestamp    TEXT,
+            campaign_slug TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS npc_summaries (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            npc_name          TEXT,
+            campaign_slug     TEXT,
+            summary           TEXT,
+            covers_through_id INTEGER,
+            created_at        TEXT
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_npc ON messages(npc_name, campaign_slug, id)"
+    )
+    conn.commit()
+    return conn
+
+
+def load_history(conn, npc_name, limit=10, campaign_slug=None, after_id=0):
+    """Load the most recent conversation turns for an NPC, skipping summarized messages."""
+    if campaign_slug:
+        rows = conn.execute(
+            "SELECT role, content FROM messages"
+            " WHERE npc_name=? AND campaign_slug=? AND id > ? ORDER BY id DESC LIMIT ?",
+            (npc_name, campaign_slug, after_id, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT role, content FROM messages WHERE npc_name=? AND id > ? ORDER BY id DESC LIMIT ?",
+            (npc_name, after_id, limit),
+        ).fetchall()
+    return [{"role": row[0], "content": row[1]} for row in reversed(rows)]
+
+
+def save_message(conn, npc_name, role, content, campaign_slug=None):
+    """Persist a message to the database."""
+    conn.execute(
+        "INSERT INTO messages (npc_name, role, content, timestamp, campaign_slug) VALUES (?, ?, ?, ?, ?)",
+        (npc_name, role, content, datetime.now(timezone.utc).isoformat(), campaign_slug),
+    )
+    conn.commit()
+
+
+# ─── Long-term memory summarization ───────────────────────────────────────────
+
+def load_summary(conn, npc_name: str, campaign_slug: str | None = None) -> dict | None:
+    """Return the latest memory summary for an NPC, or None if none exists."""
+    if campaign_slug:
+        row = conn.execute(
+            "SELECT summary, covers_through_id FROM npc_summaries"
+            " WHERE npc_name=? AND campaign_slug=? ORDER BY id DESC LIMIT 1",
+            (npc_name, campaign_slug),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT summary, covers_through_id FROM npc_summaries"
+            " WHERE npc_name=? ORDER BY id DESC LIMIT 1",
+            (npc_name,),
+        ).fetchone()
+    return {"summary": row[0], "covers_through_id": row[1]} if row else None
+
+
+def save_summary(conn, npc_name: str, campaign_slug: str | None,
+                 summary: str, covers_through_id: int):
+    conn.execute(
+        "INSERT INTO npc_summaries (npc_name, campaign_slug, summary, covers_through_id, created_at)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (npc_name, campaign_slug, summary, covers_through_id,
+         datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+
+
+def count_messages_since(conn, npc_name: str, campaign_slug: str | None, after_id: int) -> int:
+    if campaign_slug:
+        return conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE npc_name=? AND campaign_slug=? AND id > ?",
+            (npc_name, campaign_slug, after_id),
+        ).fetchone()[0]
+    return conn.execute(
+        "SELECT COUNT(*) FROM messages WHERE npc_name=? AND id > ?",
+        (npc_name, after_id),
+    ).fetchone()[0]
+
+
+def get_messages_for_summary(conn, npc_name: str, campaign_slug: str | None,
+                              after_id: int, keep_last: int) -> tuple[list[dict], int]:
+    """Return (messages_to_summarize, max_id_included). Keeps `keep_last` recent messages unsummarized."""
+    if campaign_slug:
+        rows = conn.execute(
+            "SELECT id, role, content FROM messages"
+            " WHERE npc_name=? AND campaign_slug=? AND id > ? ORDER BY id",
+            (npc_name, campaign_slug, after_id),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, role, content FROM messages WHERE npc_name=? AND id > ? ORDER BY id",
+            (npc_name, after_id),
+        ).fetchall()
+    if len(rows) <= keep_last:
+        return [], 0
+    to_summarize = rows[:-keep_last]
+    return [{"role": r[1], "content": r[2]} for r in to_summarize], to_summarize[-1][0]
+
+
+def build_summary(messages: list[dict], existing_summary: str | None,
+                  npc_name: str, ollama_url: str, model: str) -> str:
+    """Call the LLM to produce or update a memory summary for an NPC."""
+    formatted = "\n".join(
+        f"{'Player' if m['role'] == 'user' else npc_name}: {m['content']}"
+        for m in messages
+    )
+    if existing_summary:
+        preamble = (
+            f"You already have this prior memory:\n{existing_summary}\n\n"
+            "Now incorporate the following additional conversation into an updated memory summary."
+        )
+    else:
+        preamble = "Summarize the following conversation."
+
+    prompt = (
+        f"{preamble}\n\n"
+        f"Write a concise factual memory (3-6 sentences) from {npc_name}'s perspective. "
+        f"Note what the player told you, what was discussed, and any important events or decisions. "
+        f"Use first-person past tense (e.g. 'A player told me...', 'I learned...'). "
+        f"Be specific about names, places, and facts. "
+        f"Do not roleplay — write only the memory summary.\n\n"
+        f"CONVERSATION:\n{formatted}"
+    )
+    response = requests.post(
+        f"{ollama_url}/api/chat",
+        json={"model": model, "stream": False,
+              "messages": [{"role": "user", "content": prompt}]},
+        timeout=60,
+    )
+    response.raise_for_status()
+    return response.json()["message"]["content"].strip()
+
+
+# ─── Ollama ────────────────────────────────────────────────────────────────────
+
+def ask_npc(system_prompt, history, user_message, ollama_url=None, model=None):
+    """Send a message to the NPC and return the response text."""
+    messages = [{"role": "system", "content": system_prompt}]
+    messages.extend(history)
+    messages.append({"role": "user", "content": user_message})
+
+    response = requests.post(
+        f"{ollama_url or OLLAMA_URL}/api/chat",
+        json={"model": model or MODEL, "stream": False, "messages": messages},
+        timeout=60,
+    )
+    response.raise_for_status()
+    return response.json()["message"]["content"].strip()
+
+
+# ─── NPC Loader ────────────────────────────────────────────────────────────────
+
+def load_npc(name, campaign_slug=None):
+    """Load an NPC profile from its JSON file."""
+    if campaign_slug:
+        path = NPC_PROFILES_DIR / campaign_slug / f"{name}.json"
+    else:
+        path = NPC_PROFILES_DIR / f"{name}.json"
+    if not path.exists():
+        raise FileNotFoundError(f"No NPC profile found at {path}")
+    with open(path) as f:
+        return json.load(f)
+
+
+# ─── Main Loop (CLI) ───────────────────────────────────────────────────────────
+
+def run(npc_name):
+    print(f"\nLoading {npc_name}...")
+
+    npc    = load_npc(npc_name)
+    conn   = init_db()
+    whisper = WhisperModel(WHISPER_MODEL, device="cpu")
+
+    print(f"\n{'─' * 40}")
+    print(f"  {npc['name']} is ready")
+    print(f"{'─' * 40}")
+    print("Speak to begin. Press Ctrl+C to exit.\n")
+
+    speak(npc["greeting"], npc["voice"])
+
+    while True:
+        try:
+            audio = record_until_silence()
+            if audio is None:
+                continue
+
+            print("🔄 Transcribing...")
+            segments, _ = whisper.transcribe(audio, beam_size=5)
+            user_text = " ".join(s.text for s in segments).strip()
+
+            if not user_text:
+                continue
+
+            print(f"\nYou:       {user_text}")
+            print(f"💭 {npc['name']} thinking...")
+            history  = load_history(conn, npc_name)
+            response = ask_npc(npc["system_prompt"], history, user_text)
+
+            print(f"{npc['name']:10} {response}\n")
+
+            save_message(conn, npc_name, "user",      user_text)
+            save_message(conn, npc_name, "assistant", response)
+
+            speak(response, npc["voice"])
+
+        except KeyboardInterrupt:
+            print("\nEnding session. Goodbye!")
+            conn.close()
+            break
+        except requests.exceptions.ConnectionError:
+            print("⚠️  Cannot reach Ollama. Is the Windows machine on and Ollama running?")
+        except Exception as e:
+            print(f"⚠️  Error: {e}")
+
+
+if __name__ == "__main__":
+    npc_name = sys.argv[1] if len(sys.argv) > 1 else "gareth"
+    run(npc_name)
