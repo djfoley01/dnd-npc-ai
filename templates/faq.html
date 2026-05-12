@@ -1,0 +1,166 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="faq-layout">
+
+  <div class="page-header" style="padding: 20px 0 4px">
+    <h2>Best Practices &amp; FAQ</h2>
+  </div>
+
+  <section class="card">
+    <h3>Hardware &amp; Models</h3>
+
+    <div class="faq-item">
+      <h4>What models work best on a Raspberry Pi 5?</h4>
+      <p>Small quantized models are the sweet spot for CPU inference. In order of recommendation:</p>
+      <ul>
+        <li><strong>gemma2:2b</strong> — fastest, good character consistency, recommended default</li>
+        <li><strong>llama3.2:3b</strong> — slightly richer responses, roughly 30% slower</li>
+        <li><strong>phi3:mini</strong> — good instruction following, reasonable speed</li>
+        <li><strong>mistral:7b-q4</strong> — best quality but 15–30s response times on Pi; fine for slower-paced sessions</li>
+      </ul>
+      <p>Avoid models above 7B on a Pi — response times will break immersion. If you have a capable machine on the same network, run Ollama there and point the app at it instead (see below).</p>
+    </div>
+
+    <div class="faq-item">
+      <h4>Running Ollama on a separate machine for faster responses</h4>
+      <p>The Pi handles audio (microphone in, speakers out) and the web UI. The heavy LLM inference can run on any machine on the same network — a Windows PC, Mac, or Linux server. This is the recommended setup for the best response times.</p>
+      <p><strong>1. Install and start Ollama on the faster machine</strong></p>
+      <p>Download from <a href="https://ollama.com" target="_blank" rel="noopener">ollama.com</a> and install. Then allow connections from other devices by setting the bind address before starting:</p>
+      <ul>
+        <li><strong>Windows:</strong> set the environment variable <code>OLLAMA_HOST=0.0.0.0</code> in System Settings → Environment Variables, then restart Ollama.</li>
+        <li><strong>Mac:</strong> <code>launchctl setenv OLLAMA_HOST "0.0.0.0"</code>, then restart Ollama from the menu bar.</li>
+        <li><strong>Linux:</strong> edit <code>/etc/systemd/system/ollama.service</code>, add <code>Environment="OLLAMA_HOST=0.0.0.0"</code> under <code>[Service]</code>, then <code>sudo systemctl restart ollama</code>.</li>
+      </ul>
+      <p><strong>2. Find the machine's local IP address</strong></p>
+      <ul>
+        <li><strong>Windows:</strong> run <code>ipconfig</code> in Command Prompt — look for the IPv4 address on your Wi-Fi or Ethernet adapter.</li>
+        <li><strong>Mac/Linux:</strong> run <code>ifconfig</code> or <code>ip addr</code>.</li>
+      </ul>
+      <p><strong>3. Allow port 11434 through the firewall on the Ollama machine</strong></p>
+      <p>Most operating systems will block inbound connections on port 11434 by default. You need to add a firewall rule to allow traffic from your local network:</p>
+      <ul>
+        <li><strong>Windows:</strong> Open <em>Windows Defender Firewall with Advanced Security</em> → Inbound Rules → New Rule → Port → TCP → 11434 → Allow the connection. Alternatively, run in PowerShell as Administrator: <code>New-NetFirewallRule -DisplayName "Ollama" -Direction Inbound -Protocol TCP -LocalPort 11434 -Action Allow</code></li>
+        <li><strong>Mac:</strong> macOS does not block outbound-initiated connections by default, so no firewall change is usually needed. If you have a third-party firewall (Little Snitch, etc.), add a rule to allow inbound TCP on port 11434.</li>
+        <li><strong>Linux (ufw):</strong> <code>sudo ufw allow 11434/tcp</code></li>
+        <li><strong>Linux (firewalld):</strong> <code>sudo firewall-cmd --permanent --add-port=11434/tcp &amp;&amp; sudo firewall-cmd --reload</code></li>
+      </ul>
+      <p><strong>4. Point the app at it</strong></p>
+      <p>In <a href="/settings">Settings → AI Provider</a>, set the Ollama URL to <code>http://&lt;local-ip&gt;:11434</code>, e.g. <code>http://192.168.1.50:11434</code>. Use the Test Connection button to confirm it's reachable.</p>
+      <p>With a modern mid-range GPU (e.g. RTX 3060), response times drop to 1–3 seconds for 2–7B models — a dramatic improvement over CPU inference on the Pi.</p>
+    </div>
+
+    <div class="faq-item">
+      <h4>What context size should I set in Ollama?</h4>
+      <p>Ollama defaults to <strong>2048 tokens</strong>, which is too small for sessions that include campaign context, world entries, and conversation history. All of this is sent to the model on every turn, and silent truncation means the NPC can lose its personality mid-session without any error.</p>
+      <p>Recommended values:</p>
+      <ul>
+        <li><strong>8192</strong> — good for most sessions (recommended default)</li>
+        <li><strong>16384</strong> — if you have a large world with many lore entries</li>
+        <li><strong>4096</strong> — minimum if you keep everything brief and your hardware is slow</li>
+      </ul>
+      <p>Set it in your Modelfile with <code>PARAMETER num_ctx 8192</code>. See the <a href="https://github.com/ollama/ollama/blob/main/docs/modelfile.md" target="_blank" rel="noopener">Ollama Modelfile docs</a> for details.</p>
+    </div>
+
+    <div class="faq-item">
+      <h4>What about Gemini?</h4>
+      <p>Gemini manages context server-side with very large windows (up to 1M tokens), so context size is not a concern. It also produces more nuanced roleplay than small local models. The tradeoff is network latency, API rate limits on the free tier, and your conversation data leaving your local network. Use <strong>gemini-2.0-flash</strong> for the best speed/quality balance. Configure it in <a href="/settings">Settings → AI Provider</a>.</p>
+    </div>
+  </section>
+
+  <section class="card">
+    <h3>Campaigns &amp; World Knowledge</h3>
+
+    <div class="faq-item">
+      <h4>How much should I put in the Campaign Context?</h4>
+      <p>Keep it to <strong>3–6 sentences</strong> covering only the things every NPC in the campaign should know: the setting, the current era, the mood of the world. Think of it as the blurb on the back of a novel.</p>
+      <p>Good: <em>"The city of Ironhold is under martial law following the assassination of the High Chancellor. Tension runs high between the merchant guilds and the city guard. Magic is distrusted by common folk."</em></p>
+      <p>Avoid plot-specific secrets, NPC-specific knowledge, or lengthy history here — it's sent to every NPC on every turn and eats into your context budget.</p>
+    </div>
+
+    <div class="faq-item">
+      <h4>How should I write World Knowledge entries?</h4>
+      <p>Each entry is injected as a single line into every NPC's context. Keep descriptions <strong>under 20 words</strong> and stick to facts any NPC in the campaign would plausibly know.</p>
+      <p>Good: <em>Location "The Rusty Flagon" — Tavern on the east docks, known for cheap ale and shady clientele.</em></p>
+      <p>Avoid writing lore essays — a long entry costs as many tokens as several conversation turns. Aim for <strong>under 30 world entries</strong> per campaign with a 7B or smaller model (roughly 15–25 tokens each).</p>
+    </div>
+
+    <div class="faq-item">
+      <h4>Should NPC-specific lore go in world entries or the system prompt?</h4>
+      <p>Put it in the <strong>NPC system prompt</strong>. World entries are shared with every NPC in the campaign — if only the guild master should know about the assassination plot, putting it in world entries means every tavern keeper and street vendor also knows. Use the system prompt for anything specific to one character's knowledge, secrets, or backstory.</p>
+    </div>
+  </section>
+
+  <section class="card">
+    <h3>NPC Design</h3>
+
+    <div class="faq-item">
+      <h4>How long should an NPC system prompt be?</h4>
+      <p>Aim for <strong>100–250 words</strong>. Cover: who they are, how they speak, what they want, what they know, and what they won't reveal. Shorter prompts leave more room for conversation history and world context. Longer prompts don't reliably improve character consistency — the model's own tendencies often override them.</p>
+      <p>Lead with voice and personality, not backstory paragraphs. A tight, vivid prompt outperforms a verbose one.</p>
+    </div>
+
+    <div class="faq-item">
+      <h4>How do I keep NPCs in character?</h4>
+      <ul>
+        <li>Open with a clear persona statement: <em>"You are Mira, a sharp-tongued elven herbalist who distrusts magic."</em></li>
+        <li>Include 2–3 speech quirks or verbal tics: <em>"You speak in rhetorical questions. You never curse."</em></li>
+        <li>Specify what the NPC does <em>not</em> know — this prevents the model from confidently making things up.</li>
+        <li>Use the <strong>Mood</strong> control during sessions to shift tone without editing the prompt.</li>
+        <li>Use <strong>DM inject notes</strong> to update the NPC's knowledge of in-game events mid-session.</li>
+      </ul>
+    </div>
+
+    <div class="faq-item">
+      <h4>What should go in the greeting?</h4>
+      <p>The greeting is spoken aloud the moment a session starts. Keep it <strong>one or two sentences</strong> in character — it sets the scene and signals to the player who they're talking to. Avoid meta-commentary like "Hello, I am ready to roleplay." Write it as the NPC would actually open a conversation.</p>
+    </div>
+  </section>
+
+  <section class="card">
+    <h3>Memory &amp; Summarization</h3>
+
+    <div class="faq-item">
+      <h4>How does long-term memory work?</h4>
+      <p>Once an NPC accumulates more than the <strong>Memory Limit</strong> (default: 40 messages), the app compresses the oldest exchanges into a short summary and injects it into the system prompt. Only the most recent <strong>History Window</strong> (default: 20 messages) are sent verbatim. This gives NPCs indefinite memory without growing the context window unboundedly.</p>
+      <p>The summary is visible on each NPC's Memory page with a purple border at the top. Messages already covered by the summary are dimmed.</p>
+    </div>
+
+    <div class="faq-item">
+      <h4>When should I adjust memory settings?</h4>
+      <ul>
+        <li><strong>Faster models or smaller context:</strong> lower Memory Limit to 20, History Window to 10.</li>
+        <li><strong>Richer sessions:</strong> raise Memory Limit to 60, History Window to 30 — gives the NPC more verbatim context before compressing.</li>
+        <li><strong>Disable auto-summarize</strong> if you want manual control or if the model isn't producing good summaries.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="card">
+    <h3>Session Tips</h3>
+
+    <div class="faq-item">
+      <h4>Push-to-talk vs. auto-detect — which should I use?</h4>
+      <p><strong>Push-to-talk (PTT)</strong> is more reliable in noisy rooms or when multiple people are talking. It prevents the NPC from responding to side conversations. Use the spacebar or the on-screen button to record.</p>
+      <p><strong>Auto-detect</strong> is more immersive for solo play or a quiet room. If it triggers on background noise, raise the <code>SILENCE_THRESHOLD</code> value in <code>pipeline.py</code> (default: 0.02).</p>
+    </div>
+
+    <div class="faq-item">
+      <h4>What are DM inject notes for?</h4>
+      <p>The DM note box lets you whisper information to the NPC mid-session without the players hearing. Use it to:</p>
+      <ul>
+        <li>Update the NPC's knowledge of in-game events (<em>"The player just showed you a royal seal"</em>)</li>
+        <li>Shift the NPC's attitude (<em>"You now recognise this person as an old enemy"</em>)</li>
+        <li>Hint at information you want the NPC to reveal naturally</li>
+        <li>Correct a factual mistake the NPC just made</li>
+      </ul>
+      <p>Inject notes are saved to history and included in future memory summaries.</p>
+    </div>
+
+    <div class="faq-item">
+      <h4>How do I switch NPCs mid-session?</h4>
+      <p>Use the NPC switcher grid in the session panel, or press number keys <strong>1–9</strong> to jump directly to an NPC. The current NPC stops immediately and the new one plays its greeting. Each NPC maintains its own separate conversation history and memory.</p>
+    </div>
+  </section>
+
+</div>
+{% endblock %}

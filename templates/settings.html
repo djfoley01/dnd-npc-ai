@@ -6,34 +6,85 @@
 
 <div class="campaign-layout">
 
-  <!-- Ollama API -->
+  <!-- AI Provider -->
   <section class="card">
-    <h3>AI Model</h3>
-    <form hx-post="/api/settings/api" hx-target="#api-saved" hx-swap="innerHTML">
-      <div class="form-row">
-        <label>Ollama URL</label>
-        <input name="ollama_url" type="text" value="{{ ollama_url }}"
-               placeholder="http://192.168.1.x:11434">
+    <h3>AI Provider</h3>
+
+    <div class="form-row" style="margin-bottom:16px">
+      <label>Provider</label>
+      <div style="display:flex;gap:16px">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:normal">
+          <input type="radio" name="provider-select" value="ollama"
+                 {{ 'checked' if provider != 'gemini' else '' }}
+                 onchange="switchProvider('ollama')">
+          Ollama <span class="hint" style="margin:0">(local)</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:normal">
+          <input type="radio" name="provider-select" value="gemini"
+                 {{ 'checked' if provider == 'gemini' else '' }}
+                 onchange="switchProvider('gemini')">
+          Gemini <span class="hint" style="margin:0">(Google)</span>
+        </label>
       </div>
-      <div class="form-row">
-        <label>Model</label>
-        <div style="flex:1;display:flex;flex-direction:column;gap:6px">
-          <div class="voice-row">
-            <input name="model" id="model-input" type="text" value="{{ model }}"
-                   placeholder="gemma2:2b" style="flex:1">
-            <button type="button" onclick="fetchModels()">Fetch Models</button>
-          </div>
-          <select id="model-select" style="display:none;width:100%"
-                  onchange="document.getElementById('model-input').value = this.value">
-          </select>
-          <p id="model-hint" class="hint" style="margin:0">Click Fetch Models to load available models from your Ollama server.</p>
+    </div>
+
+    <!-- Ollama section -->
+    <div id="provider-ollama" {% if provider == 'gemini' %}style="display:none"{% endif %}>
+      <form hx-post="/api/settings/api" hx-target="#api-saved" hx-swap="innerHTML">
+        <div class="form-row">
+          <label>Ollama URL</label>
+          <input name="ollama_url" type="text" value="{{ ollama_url }}"
+                 placeholder="http://192.168.1.x:11434">
         </div>
-      </div>
-      <div class="form-row" style="align-items:center">
-        <button type="submit">Save</button>
-        <span id="api-saved" style="margin-left:10px"></span>
-      </div>
-    </form>
+        <div class="form-row">
+          <label>Model</label>
+          <div style="flex:1;display:flex;flex-direction:column;gap:6px">
+            <div class="voice-row">
+              <input name="model" id="model-input" type="text" value="{{ model }}"
+                     placeholder="gemma2:2b" style="flex:1">
+              <button type="button" onclick="fetchModels()">Fetch Models</button>
+            </div>
+            <select id="model-select" style="display:none;width:100%"
+                    onchange="document.getElementById('model-input').value = this.value">
+            </select>
+            <p id="model-hint" class="hint" style="margin:0">Click Fetch Models to load available models from your Ollama server.</p>
+          </div>
+        </div>
+        <p class="hint" style="margin:4px 0 12px">
+          <strong>Context size:</strong> Ollama defaults to 2048 tokens, which is too small for sessions with campaign context, world entries, and conversation history. Set <code>num_ctx</code> to <strong>8192</strong> in your Modelfile (or 16384 for large world builds). See the <a href="https://github.com/ollama/ollama/blob/main/docs/modelfile.md" target="_blank" rel="noopener">Ollama Modelfile docs</a>.
+        </p>
+        <div class="form-row" style="align-items:center;gap:8px;flex-wrap:wrap">
+          <button type="submit">Save</button>
+          <button type="button" onclick="testConnection('ollama')">Test Connection</button>
+          <span id="api-saved" style="margin-left:4px"></span>
+          <span id="ollama-test-result"></span>
+        </div>
+      </form>
+    </div>
+
+    <!-- Gemini section -->
+    <div id="provider-gemini" {% if provider != 'gemini' %}style="display:none"{% endif %}>
+      <form hx-post="/api/settings/gemini" hx-target="#gemini-saved" hx-swap="innerHTML">
+        <div class="form-row">
+          <label>API Key</label>
+          <input name="gemini_api_key" type="password" value=""
+                 placeholder="{{ '(saved — enter new key to replace)' if gemini_key_set else 'AIza...' }}"
+                 autocomplete="off" style="flex:1">
+        </div>
+        <div class="form-row">
+          <label>Model</label>
+          <input name="gemini_model" type="text" value="{{ gemini_model }}"
+                 placeholder="gemini-2.0-flash" style="flex:1">
+        </div>
+        <p class="hint" style="margin:0 0 12px">Get an API key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com</a>. The free tier works for most sessions.</p>
+        <div class="form-row" style="align-items:center;gap:8px;flex-wrap:wrap">
+          <button type="submit">Save</button>
+          <button type="button" onclick="testConnection('gemini')">Test Connection</button>
+          <span id="gemini-saved" style="margin-left:4px"></span>
+          <span id="gemini-test-result"></span>
+        </div>
+      </form>
+    </div>
   </section>
 
   <!-- TTS -->
@@ -62,6 +113,35 @@
     </div>
   </section>
 
+  <!-- Audio -->
+  <section class="card">
+    <h3>Audio</h3>
+    <form hx-post="/api/settings/audio" hx-target="#audio-saved" hx-swap="innerHTML">
+      <div class="form-row">
+        <label>Silence threshold</label>
+        <div style="flex:1;display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;align-items:center;gap:10px">
+            <input name="silence_threshold" type="range"
+                   min="0.005" max="0.15" step="0.005"
+                   value="{{ silence_threshold }}"
+                   oninput="document.getElementById('threshold-val').textContent = parseFloat(this.value).toFixed(3)"
+                   style="flex:1">
+            <span id="threshold-val" style="font-variant-numeric:tabular-nums;min-width:3.5ch">{{ '%.3f' % silence_threshold }}</span>
+          </div>
+          <p class="hint" style="margin:0">
+            How loud audio must be before the mic starts recording (auto-detect mode only).
+            Raise if background noise triggers false recordings; lower if your voice isn't being picked up.
+            Default: 0.020. Typical range: 0.010 – 0.060.
+          </p>
+        </div>
+      </div>
+      <div class="form-row" style="align-items:center;margin-top:6px">
+        <button type="submit">Save</button>
+        <span id="audio-saved" style="margin-left:10px"></span>
+      </div>
+    </form>
+  </section>
+
   <!-- Memory & Summarization -->
   <section class="card">
     <h3>Memory &amp; Summarization</h3>
@@ -82,14 +162,14 @@
         <label>Memory limit</label>
         <div style="flex:1;display:flex;flex-direction:column;gap:4px">
           <input name="memory_limit" type="number" min="10" max="200" value="{{ memory_limit }}" style="width:80px">
-          <p class="hint" style="margin:0">Total messages before summarization triggers. Default: 20.</p>
+          <p class="hint" style="margin:0">Total messages before summarization triggers. Default: 40.</p>
         </div>
       </div>
       <div class="form-row">
         <label>History window</label>
         <div style="flex:1;display:flex;flex-direction:column;gap:4px">
           <input name="history_window" type="number" min="4" max="50" value="{{ history_window }}" style="width:80px">
-          <p class="hint" style="margin:0">Recent messages always passed verbatim to the LLM. Default: 10.</p>
+          <p class="hint" style="margin:0">Recent messages always passed verbatim to the LLM after a summary exists. Default: 20.</p>
         </div>
       </div>
       <div class="form-row" style="align-items:center">
@@ -156,6 +236,38 @@
 </div>
 
 <script>
+function switchProvider(provider) {
+  document.getElementById('provider-ollama').style.display = provider === 'ollama' ? '' : 'none';
+  document.getElementById('provider-gemini').style.display = provider === 'gemini' ? '' : 'none';
+}
+
+function testConnection(provider) {
+  const resultEl = document.getElementById(provider === 'gemini' ? 'gemini-test-result' : 'ollama-test-result');
+  resultEl.innerHTML = '<span class="hint">Testing…</span>';
+
+  const body = { provider };
+  if (provider === 'gemini') {
+    body.api_key = document.querySelector('[name="gemini_api_key"]').value;
+  } else {
+    body.url = document.querySelector('[name="ollama_url"]').value;
+  }
+
+  fetch('/api/settings/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+    .then(r => r.json())
+    .then(data => {
+      resultEl.innerHTML = data.ok
+        ? `<span class="saved-badge">${data.message}</span>`
+        : `<span class="save-error">${data.message}</span>`;
+    })
+    .catch(err => {
+      resultEl.innerHTML = `<span class="save-error">Request failed: ${err}</span>`;
+    });
+}
+
 function showResetConfirm() {
   document.getElementById('reset-confirm').style.display = 'block';
   document.getElementById('reset-input').value = '';

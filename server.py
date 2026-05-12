@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -13,6 +14,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+
+# websockets 14+ rejects connections that reuse HTTP keep-alive sockets for the
+# WebSocket upgrade (the browser retries instantly and succeeds). Demote those
+# log entries from INFO to DEBUG so they don't clutter production output.
+class _WsRejectFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if "connection rejected" in record.getMessage():
+            record.levelno = logging.DEBUG
+            record.levelname = "DEBUG"
+        return True
+
+logging.getLogger("uvicorn.error").addFilter(_WsRejectFilter())
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -201,18 +214,26 @@ def _controls_ctx(conn: sqlite3.Connection | None = None) -> dict:
         conn = get_db()
     try:
         active = _active_campaign(conn)
+        npcs = []
         if active:
             npc_dir = NPC_PROFILES_DIR / active["slug"]
-            npc_names = [p.stem for p in sorted(npc_dir.glob("*.json"))] if npc_dir.exists() else []
-        else:
-            npc_names = []
+            if npc_dir.exists():
+                for p in sorted(npc_dir.glob("*.json")):
+                    try:
+                        with open(p) as f:
+                            data = json.load(f)
+                        npcs.append({"slug": p.stem, "name": data.get("name", p.stem)})
+                    except Exception:
+                        npcs.append({"slug": p.stem, "name": p.stem})
     finally:
         if close:
             conn.close()
     return {
-        "npc_names": npc_names,
+        "npcs": npcs,
+        "npc_names": [n["slug"] for n in npcs],
         "is_running": pipeline_service.is_running,
         "active_npc": pipeline_service.active_npc,
+        "active_npc_slug": pipeline_service.active_npc_slug,
         "ptt_mode": pipeline_service.ptt_mode,
         "mood": pipeline_service.mood,
         "active_campaign_name": active["name"] if active else None,
@@ -250,9 +271,25 @@ async def lifespan(app: FastAPI):
         pipeline_service.set_api(rows.get("ollama_url", OLLAMA_URL), rows.get("model", MODEL))
     if "memory_limit" in rows or "history_window" in rows or "auto_summarize" in rows:
         pipeline_service.set_memory(
-            int(rows.get("memory_limit", "20")),
-            int(rows.get("history_window", "10")),
+            int(rows.get("memory_limit", "40")),
+            int(rows.get("history_window", "20")),
             rows.get("auto_summarize", "1") == "1",
+        )
+    if "silence_threshold" in rows:
+        try:
+            pipeline_service.set_silence_threshold(float(rows["silence_threshold"]))
+        except ValueError:
+            pass
+    if "provider" in rows:
+        provider = rows.get("provider", "ollama")
+        api_key = rows.get("gemini_api_key", "")
+        # Don't activate Gemini at startup if the key was never saved
+        if provider == "gemini" and not api_key:
+            provider = "ollama"
+        pipeline_service.set_provider(
+            provider,
+            api_key if api_key else None,
+            rows.get("gemini_model") or None,
         )
     conn.close()
     broadcast_task = asyncio.create_task(_broadcast_events())
@@ -364,9 +401,18 @@ async def settings_page(request: Request):
         "model": rows.get("model", MODEL),
         "streaming_tts": rows.get("streaming_tts", "0") == "1",
         "auto_summarize": rows.get("auto_summarize", "1") == "1",
-        "memory_limit": int(rows.get("memory_limit", "20")),
-        "history_window": int(rows.get("history_window", "10")),
+        "memory_limit": int(rows.get("memory_limit", "40")),
+        "history_window": int(rows.get("history_window", "20")),
+        "silence_threshold": float(rows.get("silence_threshold", "0.02")),
+        "provider": rows.get("provider", "ollama"),
+        "gemini_key_set": bool(rows.get("gemini_api_key", "")),
+        "gemini_model": rows.get("gemini_model", "gemini-2.0-flash"),
     })
+
+
+@app.get("/faq", response_class=HTMLResponse)
+async def faq_page(request: Request):
+    return t(request, "faq.html")
 
 
 @app.get("/campaign")
@@ -755,10 +801,89 @@ async def save_api_settings(request: Request):
     conn = get_db()
     conn.execute("INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('ollama_url', ?)", (ollama_url,))
     conn.execute("INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('model', ?)", (model,))
+    conn.execute("INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('provider', 'ollama')")
     conn.commit()
     conn.close()
     pipeline_service.set_api(ollama_url, model)
+    pipeline_service.set_provider("ollama")  # switches provider without touching Gemini creds
     return _ok("Saved")
+
+
+@app.post("/api/settings/gemini", response_class=HTMLResponse)
+async def save_gemini_settings(request: Request):
+    form = await request.form()
+    new_key = str(form.get("gemini_api_key", "")).strip()
+    gemini_model = str(form.get("gemini_model", "gemini-2.0-flash")).strip() or "gemini-2.0-flash"
+    conn = get_db()
+    # Keep the existing stored key if the user left the field blank
+    if not new_key:
+        row = conn.execute(
+            "SELECT value FROM campaign_settings WHERE key='gemini_api_key'"
+        ).fetchone()
+        new_key = row[0] if row else ""
+    if not new_key:
+        conn.close()
+        return _err("API key is required")
+    conn.execute("INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('provider', 'gemini')")
+    conn.execute("INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('gemini_api_key', ?)", (new_key,))
+    conn.execute("INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('gemini_model', ?)", (gemini_model,))
+    conn.commit()
+    conn.close()
+    pipeline_service.set_provider("gemini", new_key, gemini_model)
+    return _ok("Saved")
+
+
+@app.post("/api/settings/test")
+async def test_connection(request: Request):
+    from urllib.parse import urlparse
+    data = await request.json()
+    provider = str(data.get("provider", "ollama"))
+    if provider not in ("ollama", "gemini"):
+        return {"ok": False, "message": "Unknown provider"}
+
+    if provider == "gemini":
+        api_key = str(data.get("api_key", "")).strip()
+        # Fall back to stored key so Test works even before the user re-enters the key
+        if not api_key:
+            conn = get_db()
+            row = conn.execute(
+                "SELECT value FROM campaign_settings WHERE key='gemini_api_key'"
+            ).fetchone()
+            conn.close()
+            api_key = row[0] if row else ""
+        if not api_key:
+            return {"ok": False, "message": "No API key configured — save one first"}
+        try:
+            resp = await asyncio.to_thread(
+                lambda: requests.get(
+                    "https://generativelanguage.googleapis.com/v1beta/openai/models",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    timeout=8,
+                )
+            )
+            resp.raise_for_status()
+            model_count = len(resp.json().get("data", []))
+            return {"ok": True, "message": f"Connected to Gemini — {model_count} model(s) available"}
+        except requests.HTTPError as exc:
+            return {"ok": False, "message": f"Gemini returned {exc.response.status_code} — check your API key"}
+        except Exception:
+            return {"ok": False, "message": "Could not reach Gemini — check your network connection"}
+    else:
+        raw_url = str(data.get("url", "")).strip().rstrip("/") or pipeline_service.ollama_url
+        parsed = urlparse(raw_url)
+        if parsed.scheme not in ("http", "https"):
+            return {"ok": False, "message": "URL must use http or https"}
+        try:
+            resp = await asyncio.to_thread(
+                lambda: requests.get(f"{raw_url}/api/tags", timeout=5)
+            )
+            resp.raise_for_status()
+            model_count = len(resp.json().get("models", []))
+            return {"ok": True, "message": f"Connected to Ollama — {model_count} model(s) found"}
+        except requests.HTTPError as exc:
+            return {"ok": False, "message": f"Ollama returned {exc.response.status_code}"}
+        except Exception:
+            return {"ok": False, "message": "Could not reach Ollama — check the URL"}
 
 
 @app.get("/api/ollama/models")
@@ -789,13 +914,35 @@ async def set_streaming_tts(request: Request):
     return _ok("Saved")
 
 
+@app.post("/api/settings/audio", response_class=HTMLResponse)
+async def save_audio_settings(request: Request):
+    form = await request.form()
+    try:
+        threshold = float(form.get("silence_threshold", "0.02"))
+        if not (0.001 <= threshold <= 0.5):
+            return _err("Threshold must be between 0.001 and 0.5")
+    except (ValueError, TypeError):
+        return _err("Invalid value")
+    conn = get_db()
+    conn.execute(
+        "INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('silence_threshold', ?)",
+        (str(threshold),),
+    )
+    conn.commit()
+    conn.close()
+    pipeline_service.set_silence_threshold(threshold)
+    return _ok("Saved")
+
+
 @app.post("/api/settings/memory", response_class=HTMLResponse)
 async def save_memory_settings(request: Request):
     form = await request.form()
     auto_summarize = "1" if form.get("auto_summarize") == "1" else "0"
     try:
-        memory_limit = max(10, min(200, int(form.get("memory_limit", "20"))))
-        history_window = max(4, min(50, int(form.get("history_window", "10"))))
+        memory_limit = max(10, min(200, int(form.get("memory_limit", "40"))))
+        history_window = max(4, min(50, int(form.get("history_window", "20"))))
+        if history_window >= memory_limit:
+            return _err("History window must be smaller than memory limit")
     except (ValueError, TypeError):
         return _err("Invalid values")
     conn = get_db()
@@ -979,9 +1126,9 @@ async def start_session(request: Request, npc_name: str = Form(...)):
         "SELECT * FROM world_entries WHERE campaign_id=? ORDER BY category, name",
         (campaign["id"],),
     ).fetchall()]
+    pipeline_service.start(safe_slug, campaign_context, world_entries, campaign_slug)
     ctx = _controls_ctx(conn)
     conn.close()
-    pipeline_service.start(safe_slug, campaign_context, world_entries, campaign_slug)
     return t(request, "partials/session_controls.html", ctx)
 
 
@@ -1051,7 +1198,13 @@ async def npc_history_page(request: Request, slug: str):
         (safe_slug, active["slug"]),
     ).fetchone()
     summary = dict(summary_row) if summary_row else None
-    after_id = summary["covers_through_id"] if summary else 0
+    after_id = (summary["covers_through_id"] or 0) if summary else 0
+    covered_count = 0
+    if after_id:
+        covered_count = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE npc_name=? AND campaign_slug=? AND id <= ?",
+            (safe_slug, active["slug"], after_id),
+        ).fetchone()[0]
     messages = [dict(r) for r in conn.execute(
         "SELECT id, role, content, timestamp FROM messages"
         " WHERE npc_name=? AND campaign_slug=? ORDER BY id",
@@ -1060,7 +1213,8 @@ async def npc_history_page(request: Request, slug: str):
     conn.close()
     return t(request, "npc_history.html", {
         "npc": npc, "slug": safe_slug, "messages": messages,
-        "campaign": dict(active), "summary": summary, "after_id": after_id,
+        "campaign": dict(active), "summary": summary,
+        "after_id": after_id, "covered_count": covered_count,
     })
 
 

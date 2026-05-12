@@ -18,7 +18,7 @@
 <div class="card" style="margin-bottom:16px;border-left:3px solid var(--accent,#7b5ea7)">
   <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px">
     <h3 style="margin:0;font-size:.9rem;color:var(--accent,#7b5ea7)">Memory Summary</h3>
-    <span class="hint" style="margin:0">covers {{ after_id }} message{{ 's' if after_id != 1 else '' }} &middot; {{ summary.created_at[:10] if summary.created_at else '' }}</span>
+    <span class="hint" style="margin:0">{{ covered_count }} message{{ 's' if covered_count != 1 else '' }} summarized &middot; {{ summary.created_at[:10] if summary.created_at else '' }}</span>
   </div>
   <p style="margin:0;white-space:pre-wrap">{{ summary.summary }}</p>
 </div>

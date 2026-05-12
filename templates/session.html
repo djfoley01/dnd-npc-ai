@@ -138,9 +138,19 @@
   }
 
   document.addEventListener('keydown', (e) => {
-    if (e.code === 'Space' && !e.repeat && !e.target.matches('textarea,input,select,button')) {
+    if (e.target.matches('textarea,input,select,button')) return;
+    if (e.repeat) return;
+    if (e.code === 'Space') {
       e.preventDefault();
       pttStart();
+      return;
+    }
+    const num = parseInt(e.key);
+    if (num >= 1 && num <= 9) {
+      // Query all buttons (including active/disabled) so key numbers match badge numbers
+      const btns = document.querySelectorAll('.npc-switch-btn');
+      const btn = btns[num - 1];
+      if (btn && !btn.disabled) btn.click();
     }
   });
   document.addEventListener('keyup', (e) => {

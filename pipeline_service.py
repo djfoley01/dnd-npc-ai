@@ -8,6 +8,8 @@ from pipeline import (
     MODEL,
     OLLAMA_URL,
     WHISPER_MODEL,
+    ask_gemini,
+    ask_gemini_streaming,
     ask_npc,
     ask_npc_streaming,
     build_summary,
@@ -37,6 +39,7 @@ class PipelineService:
         self._whisper = None
         self._whisper_lock = threading.Lock()
         self.active_npc: str | None = None
+        self.active_npc_slug: str | None = None
         self.campaign_slug: str | None = None
         self.is_running = False
         self.ptt_mode = False
@@ -44,9 +47,13 @@ class PipelineService:
         self.streaming_tts = False
         self.ollama_url = OLLAMA_URL
         self.model = MODEL
-        self.memory_limit = 20
-        self.history_window = 10
+        self.memory_limit = 40
+        self.history_window = 20
         self.auto_summarize = True
+        self.provider = "ollama"
+        self.gemini_api_key = ""
+        self.gemini_model = "gemini-2.0-flash"
+        self.silence_threshold = 0.02
 
     def preload_whisper(self):
         """Load the Whisper model in the background so the first session starts instantly."""
@@ -110,6 +117,18 @@ class PipelineService:
         self.ollama_url = ollama_url.rstrip("/")
         self.model = model
 
+    def set_silence_threshold(self, value: float):
+        self.silence_threshold = max(0.001, min(0.5, value))
+
+    def set_provider(self, provider: str, api_key: str | None = None, model: str | None = None):
+        if provider not in ("ollama", "gemini"):
+            raise ValueError(f"Unknown provider: {provider!r}")
+        self.provider = provider
+        if api_key is not None:
+            self.gemini_api_key = api_key
+        if model is not None:
+            self.gemini_model = model or "gemini-2.0-flash"
+
     def set_memory(self, limit: int, window: int, enabled: bool):
         self.memory_limit = max(10, limit)
         self.history_window = max(4, min(window, self.memory_limit - 2))
@@ -159,7 +178,13 @@ class PipelineService:
             new_summary = build_summary(
                 messages, existing_summary or None, npc_name,
                 self.ollama_url, self.model,
+                provider=self.provider,
+                gemini_api_key=self.gemini_api_key,
+                gemini_model=self.gemini_model,
             )
+            if not new_summary or len(new_summary.strip()) < 20:
+                self._emit("error", "Memory summarization returned an empty response — skipping")
+                return existing_summary, after_id
             save_summary(conn, npc_slug, campaign_slug, new_summary, max_id)
             return new_summary, max_id
         except Exception as exc:
@@ -177,46 +202,80 @@ class PipelineService:
     def _generate_response(self, system_prompt: str, history: list, user_text: str,
                            voice: str, speaker) -> str:
         prompt = self._apply_mood(system_prompt)
+        self._emit("status", "thinking")
         if self.streaming_tts:
-            self._emit("status", "thinking")
             parts: list[str] = []
 
             def on_sentence(s: str):
                 parts.append(s)
                 self._emit("npc", s)
 
-            return speak_streaming(
-                ask_npc_streaming(prompt, history, user_text,
-                                  ollama_url=self.ollama_url, model=self.model),
-                voice, speaker, on_sentence=on_sentence,
-            )
+            if self.provider == "gemini":
+                token_gen = ask_gemini_streaming(
+                    prompt, history, user_text,
+                    api_key=self.gemini_api_key, model=self.gemini_model,
+                )
+            else:
+                token_gen = ask_npc_streaming(
+                    prompt, history, user_text,
+                    ollama_url=self.ollama_url, model=self.model,
+                )
+            return speak_streaming(token_gen, voice, speaker, on_sentence=on_sentence)
         else:
-            self._emit("status", "thinking")
-            response = ask_npc(prompt, history, user_text,
-                               ollama_url=self.ollama_url, model=self.model)
+            if self.provider == "gemini":
+                response = ask_gemini(
+                    prompt, history, user_text,
+                    api_key=self.gemini_api_key, model=self.gemini_model,
+                )
+            else:
+                response = ask_npc(
+                    prompt, history, user_text,
+                    ollama_url=self.ollama_url, model=self.model,
+                )
             self._emit("npc", response)
             speak(response, voice, speaker)
             return response
 
     def _handle_inject(self, conn, npc: dict, npc_slug: str, system_prompt: str,
                        voice: str, speaker, campaign_slug: str | None,
-                       after_id: int = 0) -> bool:
+                       after_id: int = 0) -> tuple[bool, str, int]:
+        """Returns (handled, summary_text, summary_after_id) — summary values unchanged if no inject."""
         try:
             injected = self._inject.get_nowait()
         except queue.Empty:
-            return False
+            return False, "", after_id
         self._emit("dm", injected)
-        history = load_history(conn, npc_slug, limit=self.history_window,
+        hist_limit = self.history_window if after_id > 0 else self.memory_limit
+        history = load_history(conn, npc_slug, limit=hist_limit,
                                campaign_slug=campaign_slug, after_id=after_id)
         user_text = f"[DM whispers to you: {injected}]"
         try:
             response = self._generate_response(system_prompt, history, user_text, voice, speaker)
         except Exception as exc:
             self._emit("error", str(exc))
-            return True
+            return True, "", after_id
         save_message(conn, npc_slug, "user", f"[DM: {injected}]", campaign_slug=campaign_slug)
         save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug)
-        return True
+        return True, "", after_id
+
+    def _run_summarize(self, conn, npc_slug, campaign_slug, npc, campaign_context,
+                       world_entries, summary_text, summary_after_id, system_prompt):
+        """Run summarization if needed and rebuild the system prompt. Always safe to call."""
+        if not self.auto_summarize:
+            return summary_text, summary_after_id, system_prompt
+        try:
+            new_summary, new_after_id = self._maybe_summarize(
+                conn, npc_slug, campaign_slug, npc["name"], summary_text, summary_after_id,
+            )
+            if new_after_id > summary_after_id:
+                summary_text = new_summary
+                summary_after_id = new_after_id
+                system_prompt = self._build_system_prompt(
+                    npc, campaign_context, world_entries, summary_text
+                )
+        except Exception as exc:
+            self._emit("error", f"Summarization failed: {exc}")
+        return summary_text, summary_after_id, system_prompt
 
     def _run(self, npc_name: str, campaign_context: str, world_entries: list,
              campaign_slug: str | None):
@@ -225,8 +284,9 @@ class PipelineService:
         conn = None
         try:
             npc = load_npc(npc_name, campaign_slug)
-            self.active_npc = npc["name"]  # display name for UI only
-            npc_slug = npc_name             # slug for all DB operations
+            self.active_npc = npc["name"]       # display name for UI only
+            self.active_npc_slug = npc_name     # slug for DB and switching
+            npc_slug = npc_name
             conn = init_db()
             voice = npc["voice"]
             speaker = npc.get("speaker")
@@ -242,7 +302,7 @@ class PipelineService:
             # Load any existing memory summary for this NPC
             summary_row = load_summary(conn, npc_slug, campaign_slug)
             summary_text = summary_row["summary"] if summary_row else ""
-            summary_after_id = summary_row["covers_through_id"] if summary_row else 0
+            summary_after_id = (summary_row["covers_through_id"] or 0) if summary_row else 0
 
             system_prompt = self._build_system_prompt(
                 npc, campaign_context, world_entries, summary_text
@@ -253,15 +313,25 @@ class PipelineService:
             speak(npc["greeting"], voice, speaker)
 
             while not self._stop.is_set():
-                if self._handle_inject(conn, npc, npc_slug, system_prompt, voice, speaker,
-                                       campaign_slug, after_id=summary_after_id):
+                handled, _, _ = self._handle_inject(conn, npc, npc_slug, system_prompt, voice, speaker,
+                                                    campaign_slug, after_id=summary_after_id)
+                if handled:
+                    summary_text, summary_after_id, system_prompt = self._run_summarize(
+                        conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
+                        summary_text, summary_after_id, system_prompt,
+                    )
                     continue
 
                 if self.ptt_mode:
                     self._emit("status", "ptt_ready")
                     while not self._stop.is_set() and not self._ptt_start.is_set():
-                        if self._handle_inject(conn, npc, npc_slug, system_prompt, voice, speaker,
-                                               campaign_slug, after_id=summary_after_id):
+                        handled, _, _ = self._handle_inject(conn, npc, npc_slug, system_prompt, voice, speaker,
+                                                            campaign_slug, after_id=summary_after_id)
+                        if handled:
+                            summary_text, summary_after_id, system_prompt = self._run_summarize(
+                                conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
+                                summary_text, summary_after_id, system_prompt,
+                            )
                             self._emit("status", "ptt_ready")
                         time.sleep(0.05)
                     if self._stop.is_set():
@@ -273,7 +343,8 @@ class PipelineService:
                     self._ptt_stop.clear()
                 else:
                     self._emit("status", "listening")
-                    audio = record_until_silence(stop_event=self._stop)
+                    audio = record_until_silence(stop_event=self._stop,
+                                                 silence_threshold=self.silence_threshold)
 
                 if audio is None or self._stop.is_set():
                     continue
@@ -291,7 +362,10 @@ class PipelineService:
 
                 self._emit("player", user_text)
 
-                history = load_history(conn, npc_slug, limit=self.history_window,
+                # Before any summary exists, show up to memory_limit messages so
+                # nothing falls into a dead zone between the window and the threshold.
+                hist_limit = self.history_window if summary_after_id > 0 else self.memory_limit
+                history = load_history(conn, npc_slug, limit=hist_limit,
                                        campaign_slug=campaign_slug, after_id=summary_after_id)
                 try:
                     response = self._generate_response(system_prompt, history, user_text, voice, speaker)
@@ -302,24 +376,17 @@ class PipelineService:
                 save_message(conn, npc_slug, "user", user_text, campaign_slug=campaign_slug)
                 save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug)
 
-                # Check if old messages should be compressed into a summary
-                if self.auto_summarize:
-                    new_summary, new_after_id = self._maybe_summarize(
-                        conn, npc_slug, campaign_slug, npc["name"],
-                        summary_text, summary_after_id,
-                    )
-                    if new_after_id > summary_after_id:
-                        summary_text = new_summary
-                        summary_after_id = new_after_id
-                        system_prompt = self._build_system_prompt(
-                            npc, campaign_context, world_entries, summary_text
-                        )
+                summary_text, summary_after_id, system_prompt = self._run_summarize(
+                    conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
+                    summary_text, summary_after_id, system_prompt,
+                )
 
         except Exception as exc:
             self._emit("error", str(exc))
         finally:
             self.is_running = False
             self.active_npc = None
+            self.active_npc_slug = None
             self.campaign_slug = None
             self.mood = "neutral"
             self.ptt_mode = False

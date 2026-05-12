@@ -26,9 +26,10 @@ from faster_whisper import WhisperModel
 
 # ─── Configuration ─────────────────────────────────────────────────────────────
 
-OLLAMA_URL    = os.environ.get("OLLAMA_URL", "http://192.168.68.71:11434")
-MODEL         = os.environ.get("OLLAMA_MODEL", "gemma2:2b")
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base")
+OLLAMA_URL      = os.environ.get("OLLAMA_URL", "http://192.168.68.71:11434")
+MODEL           = os.environ.get("OLLAMA_MODEL", "gemma2:2b")
+WHISPER_MODEL   = os.environ.get("WHISPER_MODEL", "base")
+GEMINI_BASE_URL = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
 
 SAMPLE_RATE           = 16000
 SILENCE_THRESHOLD     = 0.02   # Raise if mic picks up too much background noise
@@ -61,8 +62,9 @@ def record_ptt(ptt_stop, stop_event=None):
     return np.concatenate(chunks).flatten()
 
 
-def record_until_silence(stop_event=None):
+def record_until_silence(stop_event=None, silence_threshold=None):
     """Record from mic until the speaker stops talking."""
+    threshold         = silence_threshold if silence_threshold is not None else SILENCE_THRESHOLD
     chunks            = []
     silent_chunks     = 0
     speaking_started  = False
@@ -77,7 +79,7 @@ def record_until_silence(stop_event=None):
             chunk, _ = stream.read(chunk_size)
             rms = np.sqrt(np.mean(chunk ** 2))
 
-            if rms > SILENCE_THRESHOLD:
+            if rms > threshold:
                 speaking_started = True
                 silent_chunks    = 0
                 chunks.append(chunk)
@@ -216,6 +218,8 @@ def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None) -> st
     play_q: _queue.Queue = _queue.Queue(maxsize=3)
     all_tokens: list[str] = []
 
+    _exc: list[BaseException] = []
+
     def producer():
         try:
             buffer = ""
@@ -239,8 +243,8 @@ def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None) -> st
                 )
                 if wav:
                     play_q.put((wav, buffer.strip()))
-        except Exception:
-            pass
+        except Exception as exc:
+            _exc.append(exc)
         finally:
             play_q.put(None)  # always signal consumer to stop
 
@@ -257,6 +261,8 @@ def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None) -> st
         _play_wav_bytes(wav)
 
     prod.join()
+    if _exc:
+        raise _exc[0]
     return "".join(all_tokens)
 
 
@@ -382,12 +388,16 @@ def get_messages_for_summary(conn, npc_name: str, campaign_slug: str | None,
 
 
 def build_summary(messages: list[dict], existing_summary: str | None,
-                  npc_name: str, ollama_url: str, model: str) -> str:
+                  npc_name: str, ollama_url: str, model: str,
+                  provider: str = "ollama", gemini_api_key: str = "",
+                  gemini_model: str = "gemini-2.0-flash") -> str:
     """Call the LLM to produce or update a memory summary for an NPC."""
-    formatted = "\n".join(
-        f"{'Player' if m['role'] == 'user' else npc_name}: {m['content']}"
-        for m in messages
-    )
+    def _label(m):
+        if m["role"] == "user":
+            return "DM Note" if m["content"].startswith("[DM:") else "Player"
+        return npc_name
+
+    formatted = "\n".join(f"{_label(m)}: {m['content']}" for m in messages)
     if existing_summary:
         preamble = (
             f"You already have this prior memory:\n{existing_summary}\n\n"
@@ -405,14 +415,83 @@ def build_summary(messages: list[dict], existing_summary: str | None,
         f"Do not roleplay — write only the memory summary.\n\n"
         f"CONVERSATION:\n{formatted}"
     )
+    user_msg = [{"role": "user", "content": prompt}]
+    if provider == "gemini" and gemini_api_key:
+        response = requests.post(
+            f"{GEMINI_BASE_URL}/chat/completions",
+            headers={"Authorization": f"Bearer {gemini_api_key}"},
+            json={"model": gemini_model, "stream": False, "messages": user_msg},
+            timeout=60,
+        )
+        response.raise_for_status()
+        data = response.json()
+        choices = data.get("choices")
+        if not choices:
+            raise ValueError(f"Unexpected Gemini response: {data}")
+        return choices[0]["message"]["content"].strip()
+    else:
+        response = requests.post(
+            f"{ollama_url}/api/chat",
+            json={"model": model, "stream": False, "messages": user_msg},
+            timeout=60,
+        )
+        response.raise_for_status()
+        return response.json()["message"]["content"].strip()
+
+
+def ask_gemini(system_prompt: str, history: list, user_message: str,
+               api_key: str, model: str = "gemini-2.0-flash") -> str:
+    """Call Gemini via its OpenAI-compatible endpoint and return the response text."""
+    messages = [{"role": "system", "content": system_prompt}]
+    messages.extend(history)
+    messages.append({"role": "user", "content": user_message})
     response = requests.post(
-        f"{ollama_url}/api/chat",
-        json={"model": model, "stream": False,
-              "messages": [{"role": "user", "content": prompt}]},
+        f"{GEMINI_BASE_URL}/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": model, "stream": False, "messages": messages},
         timeout=60,
     )
     response.raise_for_status()
-    return response.json()["message"]["content"].strip()
+    data = response.json()
+    choices = data.get("choices")
+    if not choices:
+        raise ValueError(f"Unexpected Gemini response: {data}")
+    return choices[0]["message"]["content"].strip()
+
+
+def ask_gemini_streaming(system_prompt: str, history: list, user_message: str,
+                         api_key: str, model: str = "gemini-2.0-flash"):
+    """Call Gemini streaming via its OpenAI-compatible endpoint, yield text tokens."""
+    messages = [{"role": "system", "content": system_prompt}]
+    messages.extend(history)
+    messages.append({"role": "user", "content": user_message})
+    with requests.post(
+        f"{GEMINI_BASE_URL}/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": model, "stream": True, "messages": messages},
+        stream=True,
+        timeout=60,
+    ) as resp:
+        resp.raise_for_status()
+        for line in resp.iter_lines():
+            if not line:
+                continue
+            text = line.decode("utf-8") if isinstance(line, bytes) else line
+            if not text.startswith("data: "):
+                continue
+            text = text[6:]
+            if text == "[DONE]":
+                break
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            choice = data.get("choices", [{}])[0]
+            if choice.get("finish_reason"):
+                break
+            token = choice.get("delta", {}).get("content", "")
+            if token:
+                yield token
 
 
 # ─── Ollama ────────────────────────────────────────────────────────────────────

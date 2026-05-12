@@ -48,6 +48,26 @@
     </select>
   </div>
 
+  <!-- NPC Switcher -->
+  {% if npcs | length > 1 %}
+  <div class="control-group">
+    <label>Switch NPC</label>
+    <div class="npc-switcher">
+      {% for npc in npcs %}
+      <button class="npc-switch-btn{% if npc.slug == active_npc_slug %} npc-switch-active{% endif %}"
+              hx-post="/api/session/start"
+              hx-vals='{"npc_name": "{{ npc.slug }}"}'
+              hx-target="#session-controls"
+              hx-swap="outerHTML"
+              {{ 'disabled' if npc.slug == active_npc_slug else '' }}>
+        {% if loop.index <= 9 %}<span class="npc-switch-num">{{ loop.index }}</span>{% endif %}
+        {{ npc.name }}
+      </button>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+
   <button class="btn-danger"
           hx-post="/api/session/stop"
           hx-target="#session-controls"
@@ -64,14 +84,14 @@
     <p class="hint"><a href="/campaigns">Set an active campaign →</a></p>
   {% endif %}
 
-  {% if npc_names %}
+  {% if npcs %}
     <form hx-post="/api/session/start"
           hx-target="#session-controls"
           hx-swap="outerHTML">
       <label>NPC</label>
       <select name="npc_name">
-        {% for name in npc_names %}
-          <option value="{{ name }}">{{ name }}</option>
+        {% for npc in npcs %}
+          <option value="{{ npc.slug }}">{{ npc.name }}</option>
         {% endfor %}
       </select>
       <button type="submit">Start</button>
