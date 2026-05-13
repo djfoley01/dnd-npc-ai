@@ -547,6 +547,40 @@ input:checked + .slider::before { transform: translateX(20px); }
 .faq-item code { background: var(--surface2); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; font-size: .85em; color: var(--accent); }
 .faq-item a { color: var(--accent); }
 
+/* ─── Setup banner ─────────────────────────────────────────────────────────── */
+.setup-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 20px;
+  background: #3a2a00;
+  border-bottom: 1px solid #6b4e00;
+  color: #f0c040;
+  font-size: .875rem;
+  line-height: 1.5;
+}
+.setup-banner code {
+  background: rgba(0,0,0,.3);
+  border: 1px solid #6b4e00;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: .85em;
+  color: #f0c040;
+}
+.setup-banner button {
+  flex-shrink: 0;
+  background: none;
+  border: none;
+  color: #f0c040;
+  font-size: 1.2rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+  opacity: .7;
+}
+.setup-banner button:hover { opacity: 1; }
+
 /* ─── Scrollbar ────────────────────────────────────────────────────────────── */
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }

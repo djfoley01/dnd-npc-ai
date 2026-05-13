@@ -33,7 +33,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from pipeline import (
-    MEMORY_DB, MODEL, NPC_PROFILES_DIR, OLLAMA_URL, VOICES_DIR,
+    MEMORY_DB, MODEL, NPC_PROFILES_DIR, OLLAMA_URL, PLAYBACK_LEAD_SILENCE_MS, VOICES_DIR,
     _prepend_silence,
 )
 from pipeline_service import PipelineService
@@ -202,7 +202,10 @@ def _resolve_npc_path(campaign_slug: str, npc_slug: str) -> Path:
 
 
 def t(request: Request, name: str, context: dict | None = None):
-    return templates.TemplateResponse(request, name, context or {})
+    ctx = context or {}
+    if "voices_empty" not in ctx:
+        ctx["voices_empty"] = not any(VOICES_DIR.glob("*.onnx"))
+    return templates.TemplateResponse(request, name, ctx)
 
 
 def _active_campaign(conn: sqlite3.Connection) -> sqlite3.Row | None:
@@ -265,6 +268,7 @@ def _err(msg: str) -> HTMLResponse:
 async def lifespan(app: FastAPI):
     MEMORY_DB.parent.mkdir(parents=True, exist_ok=True)
     NPC_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    VOICES_DIR.mkdir(parents=True, exist_ok=True)
     conn = get_db()
     ensure_tables(conn)
     _migrate(conn)
@@ -282,6 +286,11 @@ async def lifespan(app: FastAPI):
     if "silence_threshold" in rows:
         try:
             pipeline_service.set_silence_threshold(float(rows["silence_threshold"]))
+        except ValueError:
+            pass
+    if "lead_silence_ms" in rows:
+        try:
+            pipeline_service.set_lead_silence(int(rows["lead_silence_ms"]))
         except ValueError:
             pass
     if "provider" in rows:
@@ -420,6 +429,7 @@ async def settings_page(request: Request):
         "memory_limit": int(rows.get("memory_limit", "40")),
         "history_window": int(rows.get("history_window", "20")),
         "silence_threshold": float(rows.get("silence_threshold", "0.02")),
+        "lead_silence_ms": int(rows.get("lead_silence_ms", str(PLAYBACK_LEAD_SILENCE_MS))),
         "provider": rows.get("provider", "ollama"),
         "gemini_key_set": bool(rows.get("gemini_api_key", "")),
         "gemini_model": rows.get("gemini_model", "gemini-2.0-flash"),
@@ -697,7 +707,8 @@ async def preview_voice(request: Request):
     return Response(content=wav_bytes, media_type="audio/wav")
 
 
-def _generate_wav(text: str, voice_model: str, speaker=None) -> bytes | None:
+def _generate_wav(text: str, voice_model: str, speaker=None, lead_silence_ms: int | None = None) -> bytes | None:
+    silence_ms = lead_silence_ms if lead_silence_ms is not None else pipeline_service.lead_silence_ms
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         tmp_path = f.name
     try:
@@ -710,7 +721,7 @@ def _generate_wav(text: str, voice_model: str, speaker=None) -> bytes | None:
             return None
         if result.returncode != 0:
             return None
-        _prepend_silence(tmp_path, 150)
+        _prepend_silence(tmp_path, silence_ms)
         with open(tmp_path, "rb") as f:
             return f.read()
     finally:
@@ -963,6 +974,26 @@ async def set_streaming_tts(request: Request):
     return _ok("Saved")
 
 
+@app.post("/api/settings/lead_silence", response_class=HTMLResponse)
+async def save_lead_silence(request: Request):
+    form = await request.form()
+    try:
+        ms = int(form.get("lead_silence_ms", str(PLAYBACK_LEAD_SILENCE_MS)))
+        if not (0 <= ms <= 500):
+            return _err("Value must be between 0 and 500 ms")
+    except (ValueError, TypeError):
+        return _err("Invalid value")
+    conn = get_db()
+    conn.execute(
+        "INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('lead_silence_ms', ?)",
+        (str(ms),),
+    )
+    conn.commit()
+    conn.close()
+    pipeline_service.set_lead_silence(ms)
+    return _ok("Saved")
+
+
 @app.post("/api/settings/audio", response_class=HTMLResponse)
 async def save_audio_settings(request: Request):
     form = await request.form()
@@ -1042,6 +1073,7 @@ async def export_data():
         "provider": rows.get("provider", "ollama"),
         "gemini_model": rows.get("gemini_model", "gemini-2.0-flash"),
         "silence_threshold": float(rows.get("silence_threshold", "0.02")),
+        "lead_silence_ms": int(rows.get("lead_silence_ms", str(PLAYBACK_LEAD_SILENCE_MS))),
         "memory_limit": int(rows.get("memory_limit", "40")),
         "history_window": int(rows.get("history_window", "20")),
         "auto_summarize": rows.get("auto_summarize", "1") == "1",
@@ -1123,6 +1155,7 @@ async def import_data(file: UploadFile = File(...)):
                 ("1" if auto_summarize else "0"),
             )
             for key, default in [("silence_threshold", "0.02"),
+                                  ("lead_silence_ms", str(PLAYBACK_LEAD_SILENCE_MS)),
                                   ("memory_limit", "40"),
                                   ("history_window", "20")]:
                 val = settings.get(key)
@@ -1150,6 +1183,11 @@ async def import_data(file: UploadFile = File(...)):
             if settings.get("silence_threshold") is not None:
                 try:
                     pipeline_service.set_silence_threshold(float(settings["silence_threshold"]))
+                except (ValueError, TypeError):
+                    pass
+            if settings.get("lead_silence_ms") is not None:
+                try:
+                    pipeline_service.set_lead_silence(int(settings["lead_silence_ms"]))
                 except (ValueError, TypeError):
                     pass
 
@@ -1229,6 +1267,13 @@ async def start_session(request: Request, npc_name: str = Form(...)):
 @app.post("/api/session/stop", response_class=HTMLResponse)
 async def stop_session(request: Request):
     pipeline_service.stop()
+    # Wait for the pipeline thread to clear is_running before rendering the
+    # controls — without this the swap returns is_running=True and looks like
+    # the button did nothing. Thread exits within ~100ms (one audio chunk).
+    for _ in range(20):
+        if not pipeline_service.is_running:
+            break
+        await asyncio.sleep(0.05)
     return t(request, "partials/session_controls.html", _controls_ctx())
 
 

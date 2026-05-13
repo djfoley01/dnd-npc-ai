@@ -111,6 +111,31 @@
         <span id="streaming-saved"></span>
       </div>
     </div>
+
+    <form hx-post="/api/settings/lead_silence" hx-target="#lead-silence-saved" hx-swap="innerHTML" style="margin-top:4px">
+      <div class="form-row">
+        <label>Lead silence</label>
+        <div style="flex:1;display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;align-items:center;gap:10px">
+            <input name="lead_silence_ms" type="range"
+                   min="0" max="500" step="10"
+                   value="{{ lead_silence_ms }}"
+                   oninput="document.getElementById('lead-silence-val').textContent = this.value + ' ms'"
+                   style="flex:1">
+            <span id="lead-silence-val" style="font-variant-numeric:tabular-nums;min-width:4.5ch">{{ lead_silence_ms }} ms</span>
+          </div>
+          <p class="hint" style="margin:0">
+            Silence prepended to each TTS response to prevent the audio device from clipping the first syllable.
+            Set to 0 if your speaker doesn't clip. Raise to 200–300 ms if the first word is still being cut off.
+            Default: 150 ms.
+          </p>
+        </div>
+      </div>
+      <div class="form-row" style="align-items:center;margin-top:6px">
+        <button type="submit">Save</button>
+        <span id="lead-silence-saved" style="margin-left:10px"></span>
+      </div>
+    </form>
   </section>
 
   <!-- Audio -->

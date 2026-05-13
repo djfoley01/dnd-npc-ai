@@ -44,6 +44,24 @@ MEMORY_DB        = _BASE / "memory" / "conversations.db"
 
 # ─── Audio Recording ───────────────────────────────────────────────────────────
 
+def check_microphone() -> str | None:
+    """Return None if a default input device is available, else a human-readable error string."""
+    try:
+        device = sd.query_devices(kind="input")
+        if device is None:
+            return "No default input device found"
+        return None
+    except Exception as exc:
+        msg = str(exc)
+        if "Invalid device" in msg or "No default" in msg or "PortAudio" in msg:
+            return (
+                "No microphone available — ensure a microphone is connected and that "
+                "this application has microphone permission "
+                "(macOS: System Settings → Privacy & Security → Microphone)"
+            )
+        return f"Microphone check failed: {msg}"
+
+
 def record_ptt(ptt_stop, stop_event=None):
     """Record until ptt_stop event is set (push-to-talk mode)."""
     chunks = []
@@ -114,8 +132,9 @@ def _prepend_silence(wav_path, ms):
         w.writeframes(silence + frames)
 
 
-def speak(text, voice_model, speaker=None):
+def speak(text, voice_model, speaker=None, lead_silence_ms=None):
     """Convert text to speech using Piper and play it."""
+    silence_ms = lead_silence_ms if lead_silence_ms is not None else PLAYBACK_LEAD_SILENCE_MS
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         tmp_path = f.name
 
@@ -130,7 +149,7 @@ def speak(text, voice_model, speaker=None):
         if result.returncode != 0:
             return  # Piper failed; skip playback silently
 
-        _prepend_silence(tmp_path, PLAYBACK_LEAD_SILENCE_MS)
+        _prepend_silence(tmp_path, silence_ms)
 
         player = "afplay" if platform.system() == "Darwin" else "aplay"
         subprocess.run([player, tmp_path], capture_output=True, timeout=60)
@@ -214,7 +233,8 @@ def ask_npc_streaming(system_prompt: str, history: list, user_message: str,
                 yield token
 
 
-def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None, stop_event=None) -> str:
+def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None, stop_event=None,
+                    lead_silence_ms=None) -> str:
     """Play TTS sentence-by-sentence while tokens stream in.
 
     Producer thread accumulates tokens → sentences → WAV bytes and puts them in a
@@ -223,6 +243,7 @@ def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None, stop_
     """
     play_q: _queue.Queue = _queue.Queue(maxsize=3)
     all_tokens: list[str] = []
+    _lead_ms = lead_silence_ms if lead_silence_ms is not None else PLAYBACK_LEAD_SILENCE_MS
 
     _exc: list[BaseException] = []
 
@@ -241,7 +262,7 @@ def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None, stop_
                         return
                     wav = _generate_wav_bytes(
                         sentence, voice, speaker,
-                        silence_ms=PLAYBACK_LEAD_SILENCE_MS if first else 0,
+                        silence_ms=_lead_ms if first else 0,
                     )
                     if wav:
                         play_q.put((wav, sentence))
@@ -249,7 +270,7 @@ def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None, stop_
             if not (stop_event and stop_event.is_set()) and buffer.strip():
                 wav = _generate_wav_bytes(
                     buffer.strip(), voice, speaker,
-                    silence_ms=PLAYBACK_LEAD_SILENCE_MS if first else 0,
+                    silence_ms=_lead_ms if first else 0,
                 )
                 if wav:
                     play_q.put((wav, buffer.strip()))

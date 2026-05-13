@@ -30,6 +30,15 @@
       </svg>
     </a>
   </nav>
+  {% if voices_empty %}
+  <div class="setup-banner" id="setup-banner">
+    <span>
+      No voice models found &mdash; NPCs will have no voice until you run
+      <code>python setup_models.py</code> in the project directory.
+    </span>
+    <button onclick="document.getElementById('setup-banner').remove()" aria-label="Dismiss">&times;</button>
+  </div>
+  {% endif %}
   <main>
     {% block content %}{% endblock %}
   </main>

@@ -58,6 +58,7 @@
   connectWs();
 
   const STATUS_LABELS = {
+    idle:            '',
     listening:       '🎤 Listening...',
     recording:       '🔴 Recording...',
     transcribing:    '🔄 Transcribing...',
@@ -74,6 +75,12 @@
 
     if (msg.type === 'init') {
       if (msg.active_npc) activeNpc = msg.active_npc;
+      // If no session is running, clear any stale status left from a previous session
+      if (!msg.is_running) {
+        currentStatus = '';
+        statusEl.textContent = '';
+        statusEl.className = 'status-badge';
+      }
       return;
     }
 

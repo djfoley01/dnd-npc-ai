@@ -7,6 +7,7 @@ from faster_whisper import WhisperModel
 from pipeline import (
     MODEL,
     OLLAMA_URL,
+    PLAYBACK_LEAD_SILENCE_MS,
     SILENCE_THRESHOLD,
     WHISPER_MODEL,
     ask_gemini,
@@ -14,6 +15,7 @@ from pipeline import (
     ask_npc,
     ask_npc_streaming,
     build_summary,
+    check_microphone,
     count_messages_since,
     get_messages_for_summary,
     init_db,
@@ -27,6 +29,17 @@ from pipeline import (
     speak,
     speak_streaming,
 )
+
+
+def _audio_device_error(exc: Exception) -> str:
+    msg = str(exc)
+    if any(k in msg for k in ("PortAudio", "InputStream", "PaError", "Invalid device")):
+        return (
+            f"Microphone error: {msg} — "
+            "check that a microphone is connected and that this application "
+            "has microphone permission (macOS: System Settings → Privacy → Microphone)"
+        )
+    return f"Recording error: {msg}"
 
 
 class PipelineService:
@@ -56,6 +69,7 @@ class PipelineService:
         self.gemini_api_key = ""
         self.gemini_model = "gemini-2.0-flash"
         self.silence_threshold = SILENCE_THRESHOLD
+        self.lead_silence_ms = PLAYBACK_LEAD_SILENCE_MS
 
     def preload_whisper(self):
         """Load the Whisper model in the background so the first session starts instantly."""
@@ -63,6 +77,7 @@ class PipelineService:
             if self._whisper is None:
                 self._emit("status", "loading_whisper")
                 self._whisper = WhisperModel(WHISPER_MODEL, device="cpu")
+        self._emit("status", "idle")
 
     def start(self, npc_name: str, campaign_context: str = "",
               world_entries: list = None, campaign_slug: str | None = None):
@@ -123,6 +138,9 @@ class PipelineService:
 
     def set_silence_threshold(self, value: float):
         self.silence_threshold = max(0.001, min(0.5, value))
+
+    def set_lead_silence(self, ms: int):
+        self.lead_silence_ms = max(0, min(500, ms))
 
     def set_provider(self, provider: str, api_key: str | None = None, model: str | None = None):
         if provider not in ("ollama", "gemini"):
@@ -225,7 +243,7 @@ class PipelineService:
                     ollama_url=self.ollama_url, model=self.model,
                 )
             return speak_streaming(token_gen, voice, speaker, on_sentence=on_sentence,
-                                   stop_event=self._stop)
+                                   stop_event=self._stop, lead_silence_ms=self.lead_silence_ms)
         else:
             if self.provider == "gemini":
                 response = ask_gemini(
@@ -238,7 +256,7 @@ class PipelineService:
                     ollama_url=self.ollama_url, model=self.model,
                 )
             self._emit("npc", response)
-            speak(response, voice, speaker)
+            speak(response, voice, speaker, lead_silence_ms=self.lead_silence_ms)
             return response
 
     def _handle_inject(self, conn, npc: dict, npc_slug: str, system_prompt: str,
@@ -313,9 +331,15 @@ class PipelineService:
                 npc, campaign_context, world_entries, summary_text
             )
 
+            mic_error = check_microphone()
+            if mic_error:
+                self._emit("error", mic_error)
+                # Don't abort — user may plug in a mic mid-session; recording calls
+                # will catch per-attempt failures and continue the loop.
+
             self._emit("status", "ready")
             self._emit("npc", npc["greeting"])
-            speak(npc["greeting"], voice, speaker)
+            speak(npc["greeting"], voice, speaker, lead_silence_ms=self.lead_silence_ms)
 
             while not self._stop.is_set():
                 handled, _, _ = self._handle_inject(conn, npc, npc_slug, system_prompt, voice, speaker,
@@ -344,12 +368,22 @@ class PipelineService:
                     self._ptt_start.clear()
                     self._ptt_stop.clear()
                     self._emit("status", "recording")
-                    audio = record_ptt(self._ptt_stop, stop_event=self._stop)
+                    try:
+                        audio = record_ptt(self._ptt_stop, stop_event=self._stop)
+                    except Exception as exc:
+                        self._emit("error", _audio_device_error(exc))
+                        time.sleep(1)
+                        continue
                     self._ptt_stop.clear()
                 else:
                     self._emit("status", "listening")
-                    audio = record_until_silence(stop_event=self._stop,
-                                                 silence_threshold=self.silence_threshold)
+                    try:
+                        audio = record_until_silence(stop_event=self._stop,
+                                                     silence_threshold=self.silence_threshold)
+                    except Exception as exc:
+                        self._emit("error", _audio_device_error(exc))
+                        time.sleep(1)
+                        continue
 
                 if audio is None or self._stop.is_set():
                     continue
@@ -393,6 +427,7 @@ class PipelineService:
             # If a newer session was started while we were winding down, leave
             # its state intact.
             if self._generation == generation:
+                self._emit("status", "idle")
                 self.is_running = False
                 self.active_npc = None
                 self.active_npc_slug = None
