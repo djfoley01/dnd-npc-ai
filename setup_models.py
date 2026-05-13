@@ -25,6 +25,17 @@ PIPER_INDEX_URL = (
 )
 PIPER_BASE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
 
+# Voices downloaded on first setup. Add any Piper voice stem here to include it.
+DEFAULT_VOICES = [
+    "en_GB-cori-high",
+    "en_GB-alba-medium",
+    "en_GB-northern_english_male-medium",
+    "en_GB-alan-medium",
+    "en_US-lessac-high",
+    "en_US-libritts-high",
+    "en_US-ryan-high"
+]
+
 
 # ─── Whisper ──────────────────────────────────────────────────────────────────
 
@@ -64,18 +75,16 @@ def _download_file(url: str, dest: Path):
 
 
 def download_voices():
-    installed = sorted(VOICES_DIR.glob("*.onnx"))
-    if not installed:
-        print("[Voices] No .onnx files in voices/ — nothing to re-download.")
-        return
-
+    VOICES_DIR.mkdir(parents=True, exist_ok=True)
     index = _fetch_index()
 
-    print(f"[Voices] {len(installed)} voice(s) installed.\n")
-    VOICES_DIR.mkdir(parents=True, exist_ok=True)
+    # Build the full list: DEFAULT_VOICES + anything already installed
+    installed_stems = {p.stem for p in VOICES_DIR.glob("*.onnx")}
+    all_stems = list(dict.fromkeys(DEFAULT_VOICES + sorted(installed_stems)))
 
-    for onnx_path in installed:
-        stem = onnx_path.stem  # e.g. "en_GB-alan-medium"
+    print(f"[Voices] {len(all_stems)} voice(s) to check.\n")
+
+    for stem in all_stems:
         print(f"  Voice: {stem}")
 
         if stem not in index:

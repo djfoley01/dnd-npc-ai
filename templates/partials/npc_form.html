@@ -1,8 +1,9 @@
 {% set slug = npc._slug if npc and npc._slug is defined else '' %}
 {% set outer_id = 'npc-' + slug if slug else 'new-npc-form' %}
 {% set voice_id = 'voice-sel-' + (slug if slug else 'new') %}
-{% set speaker_id = 'speaker-inp-' + (slug if slug else 'new') %}
+{% set speaker_wrap_id = 'speaker-wrap-' + (slug if slug else 'new') %}
 {% set greeting_id = 'greeting-inp-' + (slug if slug else 'new') %}
+{% set current_speaker = npc.speaker if npc and npc.speaker is defined else '' %}
 
 <div class="npc-form-card" id="{{ outer_id }}">
   <h3>{{ 'Edit ' + npc.name if npc else 'New NPC' }}</h3>
@@ -23,19 +24,24 @@
     <div class="form-row">
       <label>Voice</label>
       <div class="voice-row">
-        <select name="voice" id="{{ voice_id }}">
+        <select name="voice" id="{{ voice_id }}"
+                onchange="onVoiceChange('{{ voice_id }}', '{{ speaker_wrap_id }}')">
           {% for v in voices %}
             <option value="{{ v }}" {{ 'selected' if npc and ('voices/' + v + '.onnx') == npc.voice else '' }}>{{ v }}</option>
           {% endfor %}
         </select>
-        <input name="speaker" id="{{ speaker_id }}" type="number" min="0"
-               placeholder="Speaker #"
-               value="{{ npc.speaker if npc and npc.speaker is defined else '' }}"
-               style="width:100px;flex-shrink:0"
-               title="Speaker index for multi-speaker voices (e.g. vctk, libritts). Leave blank for single-speaker voices.">
-        <button type="button" onclick="previewVoice('{{ voice_id }}', '{{ greeting_id }}', '{{ speaker_id }}')">▶ Preview</button>
+        <div id="{{ speaker_wrap_id }}" style="display:contents">
+          <input name="speaker" type="number" min="0"
+                 placeholder="Speaker #"
+                 value="{{ current_speaker }}"
+                 style="width:110px;flex-shrink:0"
+                 title="Speaker index for multi-speaker voices. Leave blank for single-speaker voices.">
+        </div>
+        <button type="button" onclick="previewVoice('{{ voice_id }}', '{{ greeting_id }}', '{{ speaker_wrap_id }}')">▶ Preview</button>
       </div>
-      <p class="hint" style="margin-top:4px">Speaker # only needed for multi-speaker voices (vctk, libritts, arctic). Try 0, 1, 2… to find a character voice.</p>
+      <p class="hint" style="margin-top:4px" id="speaker-hint-{{ slug if slug else 'new' }}">
+        Detecting speaker options…
+      </p>
     </div>
 
     <div class="form-row">
@@ -64,3 +70,33 @@
     </div>
   </form>
 </div>
+<script>
+(function() {
+  const voiceId = '{{ voice_id }}';
+  const wrapId  = '{{ speaker_wrap_id }}';
+  const hintId  = 'speaker-hint-{{ slug if slug else "new" }}';
+  const current = '{{ current_speaker }}';
+
+  fetch(`/api/voices/${encodeURIComponent(document.getElementById(voiceId).value)}/info`)
+    .then(r => r.ok ? r.json() : null)
+    .then(info => {
+      const hint = document.getElementById(hintId);
+      const wrap = document.getElementById(wrapId);
+      if (!info || info.num_speakers <= 1) {
+        wrap.innerHTML = '<input name="speaker" type="hidden" value="">';
+        if (hint) hint.textContent = 'Single speaker voice — no speaker selection needed.';
+        return;
+      }
+      const cur = current !== '' ? parseInt(current) : 0;
+      const options = info.speakers.map(s =>
+        `<option value="${s.id}"${s.id === cur ? ' selected' : ''}>${s.name}</option>`
+      ).join('');
+      wrap.innerHTML = `<select name="speaker" style="flex:1;min-width:0">${options}</select>`;
+      if (hint) hint.textContent = `${info.num_speakers} speakers available — select one to preview.`;
+    })
+    .catch(() => {
+      const hint = document.getElementById(hintId);
+      if (hint) hint.textContent = 'Speaker # only needed for multi-speaker voices (vctk, libritts, arctic).';
+    });
+})();
+</script>

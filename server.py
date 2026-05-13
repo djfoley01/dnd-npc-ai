@@ -42,6 +42,8 @@ _HERE = Path(__file__).parent
 
 active_connections: set[WebSocket] = set()
 pipeline_service = PipelineService()
+_recent_events: list[dict] = []
+_RECENT_EVENT_LIMIT = 60
 
 
 # ─── DB helpers ────────────────────────────────────────────────────────────────
@@ -49,6 +51,7 @@ pipeline_service = PipelineService()
 def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(MEMORY_DB)
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -188,11 +191,12 @@ def _safe_npc_slug(raw: str) -> str:
 
 def _resolve_npc_path(campaign_slug: str, npc_slug: str) -> Path:
     """Resolve an NPC path and raise 400 if it escapes the campaign directory.
-    Both slugs are sanitized here so callers don't need to pre-sanitize campaign_slug."""
+    Both slugs are sanitized inside this function."""
     safe_camp = re.sub(r"[^a-z0-9_]", "_", campaign_slug.lower()).strip("_") or "campaign"
+    safe_slug = _safe_npc_slug(npc_slug)
     base = (NPC_PROFILES_DIR / safe_camp).resolve()
-    path = (base / f"{npc_slug}.json").resolve()
-    if not str(path).startswith(str(base) + os.sep) and path != base:
+    path = (base / f"{safe_slug}.json").resolve()
+    if not str(path).startswith(str(base) + os.sep):
         raise HTTPException(400, "Invalid NPC identifier")
     return path
 
@@ -317,12 +321,17 @@ async def _broadcast_events():
         await asyncio.sleep(0.1)
         # Always drain to prevent unbounded queue growth, even with no clients
         events = pipeline_service.get_events()
+        if events:
+            _recent_events.extend(events)
+            del _recent_events[:-_RECENT_EVENT_LIMIT]
         if not events or not active_connections:
             continue
         dead = set()
         for event in events:
             payload = json.dumps(event)
             for ws in list(active_connections):
+                if ws in dead:
+                    continue
                 try:
                     await ws.send_text(payload)
                 except Exception:
@@ -342,6 +351,13 @@ async def ws_endpoint(ws: WebSocket):
             "is_running": pipeline_service.is_running,
             "active_npc": pipeline_service.active_npc,
         }))
+        # Replay recent events so a reconnecting client catches up on the transcript
+        for event in list(_recent_events):
+            try:
+                await ws.send_text(json.dumps(event))
+            except Exception:
+                active_connections.discard(ws)
+                return
         while True:
             await ws.receive_text()
     except Exception:
@@ -517,6 +533,9 @@ def _npc_from_form(form) -> tuple[dict, str]:
         raise ValueError("Name is required")
     if not voice:
         raise ValueError("Voice is required")
+    available_voices = {p.stem for p in VOICES_DIR.glob("*.onnx")}
+    if voice not in available_voices:
+        raise ValueError(f"Unknown voice: {voice!r}")
     if not greeting:
         raise ValueError("Greeting is required")
     if not system_prompt:
@@ -595,9 +614,7 @@ async def delete_npc(slug: str):
         raise HTTPException(400, "No active campaign")
     safe_slug = _safe_npc_slug(slug)
     path = _resolve_npc_path(active["slug"], safe_slug)
-    if path.exists():
-        path.unlink()
-    # Clear conversation history and summaries for this NPC in this campaign
+    # DB commit first so history is always cleaned up even if file removal fails
     conn.execute(
         "DELETE FROM messages WHERE npc_name=? AND campaign_slug=?",
         (safe_slug, active["slug"]),
@@ -608,6 +625,8 @@ async def delete_npc(slug: str):
     )
     conn.commit()
     conn.close()
+    if path.exists():
+        path.unlink()
     return Response(status_code=200)
 
 
@@ -630,6 +649,30 @@ async def copy_npc(request: Request, slug: str):
     dest = _npc_dir(target_slug) / f"{safe_slug}.json"
     shutil.copy2(src, dest)
     return _ok("Copied")
+
+
+@app.get("/api/voices/{stem}/info")
+async def voice_info(stem: str):
+    safe_stem = re.sub(r"[^a-zA-Z0-9_\-]", "", stem)
+    json_path = (VOICES_DIR / f"{safe_stem}.onnx.json").resolve()
+    if not str(json_path).startswith(str(VOICES_DIR.resolve()) + os.sep):
+        raise HTTPException(400, "Invalid voice")
+    if not json_path.exists():
+        raise HTTPException(404, "Voice config not found")
+    with open(json_path) as f:
+        config = json.load(f)
+    num_speakers = config.get("num_speakers", 1)
+    speaker_id_map = config.get("speaker_id_map", {})
+    if speaker_id_map:
+        speakers = [
+            {"id": v, "name": k}
+            for k, v in sorted(speaker_id_map.items(), key=lambda x: x[1])
+        ]
+    elif num_speakers > 1:
+        speakers = [{"id": i, "name": f"Speaker {i}"} for i in range(num_speakers)]
+    else:
+        speakers = []
+    return {"num_speakers": num_speakers, "speakers": speakers}
 
 
 @app.post("/api/npc/preview")
@@ -661,7 +704,10 @@ def _generate_wav(text: str, voice_model: str, speaker=None) -> bytes | None:
         cmd = [sys.executable, "-m", "piper", "--model", voice_model, "--output_file", tmp_path]
         if speaker is not None:
             cmd += ["--speaker", str(speaker)]
-        result = subprocess.run(cmd, input=text.encode(), capture_output=True)
+        try:
+            result = subprocess.run(cmd, input=text.encode(), capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return None
         if result.returncode != 0:
             return None
         _prepend_silence(tmp_path, 150)
@@ -873,9 +919,12 @@ async def test_connection(request: Request):
         parsed = urlparse(raw_url)
         if parsed.scheme not in ("http", "https"):
             return {"ok": False, "message": "URL must use http or https"}
+        # Reconstruct base URL (scheme + host + port only) to avoid double-path if
+        # the user pastes a full URL like http://host:11434/api/tags
+        base_url = f"{parsed.scheme}://{parsed.netloc}"
         try:
             resp = await asyncio.to_thread(
-                lambda: requests.get(f"{raw_url}/api/tags", timeout=5)
+                lambda: requests.get(f"{base_url}/api/tags", timeout=5)
             )
             resp.raise_for_status()
             model_count = len(resp.json().get("models", []))
@@ -941,8 +990,8 @@ async def save_memory_settings(request: Request):
     try:
         memory_limit = max(10, min(200, int(form.get("memory_limit", "40"))))
         history_window = max(4, min(50, int(form.get("history_window", "20"))))
-        if history_window >= memory_limit:
-            return _err("History window must be smaller than memory limit")
+        if history_window >= memory_limit - 1:
+            return _err("History window must be at least 2 less than memory limit")
     except (ValueError, TypeError):
         return _err("Invalid values")
     conn = get_db()
@@ -990,6 +1039,13 @@ async def export_data():
         "model": rows.get("model", MODEL),
         "streaming_tts": rows.get("streaming_tts", "0") == "1",
         "active_campaign": rows.get("active_campaign"),
+        "provider": rows.get("provider", "ollama"),
+        "gemini_model": rows.get("gemini_model", "gemini-2.0-flash"),
+        "silence_threshold": float(rows.get("silence_threshold", "0.02")),
+        "memory_limit": int(rows.get("memory_limit", "40")),
+        "history_window": int(rows.get("history_window", "20")),
+        "auto_summarize": rows.get("auto_summarize", "1") == "1",
+        # gemini_api_key intentionally omitted — never export secrets
     }
     campaigns = []
     for c in conn.execute("SELECT * FROM campaigns ORDER BY name").fetchall():
@@ -1035,14 +1091,22 @@ async def import_data(file: UploadFile = File(...)):
         data = json.loads(content)
     except Exception:
         return _err("Invalid JSON file")
+    if not isinstance(data, dict):
+        return _err("Invalid backup format")
     version = data.get("version", 1)
     if version not in (1, 2):
         return _err("Unsupported export version")
+    for c in data.get("campaigns", []):
+        if not isinstance(c, dict) or "name" not in c:
+            return _err("Malformed campaign data in backup file")
+        for npc in c.get("npcs", []):
+            if not isinstance(npc, dict) or not npc.get("name"):
+                return _err("Malformed NPC data in backup file")
 
     conn = get_db()
     try:
         if settings := data.get("settings"):
-            for key in ("ollama_url", "model", "active_campaign"):
+            for key in ("ollama_url", "model", "active_campaign", "provider", "gemini_model"):
                 val = settings.get(key)
                 if val:
                     conn.execute(
@@ -1053,11 +1117,41 @@ async def import_data(file: UploadFile = File(...)):
                 "INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('streaming_tts', ?)",
                 ("1" if streaming else "0"),
             )
+            auto_summarize = settings.get("auto_summarize", True)
+            conn.execute(
+                "INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('auto_summarize', ?)",
+                ("1" if auto_summarize else "0"),
+            )
+            for key, default in [("silence_threshold", "0.02"),
+                                  ("memory_limit", "40"),
+                                  ("history_window", "20")]:
+                val = settings.get(key)
+                if val is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO campaign_settings (key, value) VALUES (?, ?)",
+                        (key, str(val)),
+                    )
             pipeline_service.set_api(
                 settings.get("ollama_url") or OLLAMA_URL,
                 settings.get("model") or MODEL,
             )
             pipeline_service.set_streaming(streaming)
+            pipeline_service.set_memory(
+                int(settings.get("memory_limit", 40)),
+                int(settings.get("history_window", 20)),
+                bool(auto_summarize),
+            )
+            if settings.get("provider"):
+                pipeline_service.set_provider(
+                    settings["provider"],
+                    None,  # never import API keys
+                    settings.get("gemini_model") or None,
+                )
+            if settings.get("silence_threshold") is not None:
+                try:
+                    pipeline_service.set_silence_threshold(float(settings["silence_threshold"]))
+                except (ValueError, TypeError):
+                    pass
 
         campaign_count, npc_count = 0, 0
 

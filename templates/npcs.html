@@ -35,10 +35,11 @@
 {% endif %}
 
 <script>
-function previewVoice(voiceSelectId, textInputId, speakerInputId) {
-  const voice   = document.getElementById(voiceSelectId).value;
-  const text    = document.getElementById(textInputId).value || 'Greetings, traveller. What brings you here today?';
-  const speakerEl = speakerInputId ? document.getElementById(speakerInputId) : null;
+function previewVoice(voiceSelectId, textInputId, speakerWrapId) {
+  const voice = document.getElementById(voiceSelectId).value;
+  const text  = document.getElementById(textInputId).value || 'Greetings, traveller. What brings you here today?';
+  const wrap  = speakerWrapId ? document.getElementById(speakerWrapId) : null;
+  const speakerEl = wrap ? wrap.querySelector('[name="speaker"]') : null;
   const speaker = speakerEl && speakerEl.value !== '' ? parseInt(speakerEl.value) : null;
   fetch('/api/npc/preview', {
     method: 'POST',
@@ -48,6 +49,32 @@ function previewVoice(voiceSelectId, textInputId, speakerInputId) {
   .then(r => { if (!r.ok) throw new Error(); return r.blob(); })
   .then(blob => new Audio(URL.createObjectURL(blob)).play())
   .catch(() => alert('Preview failed. Is the voice model downloaded?'));
+}
+
+function onVoiceChange(voiceSelectId, speakerWrapId) {
+  const stem = document.getElementById(voiceSelectId).value;
+  const wrap = document.getElementById(speakerWrapId);
+  if (!wrap) return;
+  const hintId = speakerWrapId.replace('speaker-wrap-', 'speaker-hint-');
+  const hint = document.getElementById(hintId);
+
+  fetch(`/api/voices/${encodeURIComponent(stem)}/info`)
+    .then(r => r.ok ? r.json() : null)
+    .then(info => {
+      if (!info || info.num_speakers <= 1) {
+        wrap.innerHTML = '<input name="speaker" type="hidden" value="">';
+        if (hint) hint.textContent = 'Single speaker voice — no speaker selection needed.';
+        return;
+      }
+      const options = info.speakers.map(s =>
+        `<option value="${s.id}">${s.name}</option>`
+      ).join('');
+      wrap.innerHTML = `<select name="speaker" style="flex:1;min-width:0">${options}</select>`;
+      if (hint) hint.textContent = `${info.num_speakers} speakers available — select one to preview.`;
+    })
+    .catch(() => {
+      if (hint) hint.textContent = 'Speaker # only needed for multi-speaker voices (vctk, libritts, arctic).';
+    });
 }
 </script>
 {% endblock %}

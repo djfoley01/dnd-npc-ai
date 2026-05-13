@@ -1,6 +1,8 @@
 # D&D NPC AI — DM Console
 
-A fully offline AI voice assistant system that brings tabletop RPG NPCs to life. Players speak to NPCs naturally; the system transcribes their speech, generates an in-character response using a local LLM, and plays it back through a character-specific voice. Conversation history persists across sessions so NPCs remember past interactions.
+A local AI voice assistant that brings tabletop RPG NPCs to life. Players speak to NPCs naturally; the system transcribes their speech, generates an in-character response via a local or cloud LLM, and plays it back through a character-specific voice. Conversation history persists across sessions so NPCs remember past interactions.
+
+The web-based DM Console runs on a Raspberry Pi (or any machine on the network) and is accessible from any browser — laptop, tablet, or phone at the table.
 
 ---
 
@@ -9,22 +11,26 @@ A fully offline AI voice assistant system that brings tabletop RPG NPCs to life.
 ```
 [Player speaks into mic]
         ↓
-Silence detection (energy threshold)
+Silence detection (energy threshold) or Push-to-Talk
         ↓
 faster-whisper (STT)  ←── runs on Raspberry Pi
         ↓
-HTTP POST → Ollama API  ←── runs on separate LLM server (PC/laptop)
+  ┌─────────────────────────────────┐
+  │  LLM Provider (choose one)      │
+  │  • Ollama (local network)       │
+  │  • Gemini (Google, via API key) │
+  └─────────────────────────────────┘
         ↓
 Piper TTS  ←── runs on Raspberry Pi
         ↓
 [NPC speaks through speaker]
         ↓
-SQLite  ←── conversation memory persisted per NPC
+SQLite  ←── conversation memory persisted per NPC, per campaign
 ```
 
-The Raspberry Pi handles all audio (microphone in, speaker out) and pipeline logic. The LLM server handles all inference. They communicate over local WiFi via the Ollama REST API.
+The Pi handles all audio (microphone in, speaker out), STT, TTS, and pipeline orchestration. The LLM can run locally on a separate machine (Ollama) or in the cloud (Gemini). Both communicate via HTTP.
 
-The web UI (DM Console) runs on the Pi and is accessible from any browser on the same network — laptop, tablet, or phone at the table.
+The web UI (FastAPI + HTMX) runs on the Pi and is accessible from any device on the local network.
 
 ---
 
@@ -48,9 +54,9 @@ The web UI (DM Console) runs on the Pi and is accessible from any browser on the
 
 > **Why active cooling?** Sustained STT + TTS workloads on all 4 cores will thermal-throttle a passively cooled Pi 5 within minutes. The official active cooler clips directly to the board without a separate bracket.
 
-### LLM Server (Inference)
+### LLM Server (Ollama, optional)
 
-The Pi does not run the LLM — it offloads inference to a separate machine on the same local network. Any machine capable of running Ollama works. Recommended minimum:
+The Pi does not run the LLM — it offloads inference to a separate machine on the same local network. Any machine capable of running Ollama works. Alternatively use Gemini with an API key (no local server required).
 
 | Component | Recommended | Minimum |
 |---|---|---|
@@ -69,9 +75,11 @@ The Pi does not run the LLM — it offloads inference to a separate machine on t
 | Component | Library / Tool |
 |---|---|
 | STT | `faster-whisper` (Whisper `base` model) |
-| LLM | Ollama + `gemma2:2b` |
+| LLM | Ollama + `gemma2:2b` **or** Google Gemini API |
 | TTS | `piper-tts` |
-| Web UI | FastAPI + HTMX |
+| Web server | `FastAPI` + `uvicorn` |
+| Frontend | `HTMX` + Jinja2 templates |
+| Real-time events | WebSocket (FastAPI) |
 | Audio I/O | `sounddevice` |
 | Conversation memory | SQLite (stdlib) |
 | Audio processing | `numpy` |
@@ -173,26 +181,7 @@ pip install \
 
 > **Note:** `piper-tts` on ARM64 builds from source. The first install takes 5–10 minutes on the Pi. Be patient.
 
-### 6. Configure the LLM Server
-
-Edit the Ollama URL in `pipeline.py` (or set environment variables):
-
-```bash
-export OLLAMA_URL="http://192.168.1.X:11434"   # replace with your server's IP
-export OLLAMA_MODEL="gemma2:2b"                # or whichever model you've pulled
-export WHISPER_MODEL="base"                    # base | small | medium
-```
-
-To make these permanent, add them to `~/.bashrc`:
-
-```bash
-echo 'export OLLAMA_URL="http://192.168.1.X:11434"' >> ~/.bashrc
-echo 'export OLLAMA_MODEL="gemma2:2b"' >> ~/.bashrc
-echo 'export WHISPER_MODEL="base"' >> ~/.bashrc
-source ~/.bashrc
-```
-
-### 7. Download Models
+### 6. Download Models
 
 Pre-download all models so the first launch is instant:
 
@@ -201,48 +190,33 @@ source venv/bin/activate
 python setup_models.py
 ```
 
-This downloads the Whisper STT model from Hugging Face and verifies all Piper voice files are present. It shows progress per file and skips anything already up to date.
+This downloads the Whisper STT model and a default set of Piper voice files. It shows progress per file and skips anything already present.
 
-Options:
 ```bash
-python setup_models.py --whisper   # Whisper STT only
+python setup_models.py --whisper   # Whisper STT model only
 python setup_models.py --voices    # Piper voices only
 ```
 
-### 8. Add Voice Files
-
-Voice `.onnx` files live in the `voices/` directory. Each voice needs two files:
-
-```
-voices/en_US-ryan-high.onnx
-voices/en_US-ryan-high.onnx.json
-```
-
-Copy your voice files from development:
-
-```bash
-scp voices/*.onnx voices/*.onnx.json pi@npcai.local:~/dnd-npc-ai/voices/
-```
-
-Or download directly on the Pi using the setup script after placing the `.onnx` files:
-
-```bash
-python setup_models.py --voices
-```
-
-Available voices: [huggingface.co/rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices)
-
-### 9. Start the DM Console
+### 7. Start the DM Console
 
 ```bash
 ./run.sh
 ```
 
-The web UI is now available at `http://npcai.local:8000` from any browser on your local network.
+The web UI is available at `http://npcai.local:8000` from any browser on your local network.
 
 > **Important:** Use `run.sh` rather than running uvicorn directly with `--reload`. The `--reload` flag uses multiprocessing which causes semaphore leaks and WebSocket 400 errors.
 
-### 10. Configure Autostart (Optional)
+### 8. Configure Your LLM Provider
+
+Open **Settings → AI Provider** in the web UI. Choose either:
+
+- **Ollama (local)** — enter the Ollama server URL and model name, then click Test Connection
+- **Gemini (Google)** — enter your API key and select a model, then click Test Connection
+
+See the sections below for server setup details.
+
+### 9. Configure Autostart (Optional)
 
 To start the DM Console automatically on boot:
 
@@ -287,47 +261,88 @@ sudo journalctl -u dnd-npc-ai -f
 
 ---
 
-## Ollama Server Setup (Windows)
+## LLM Provider Setup
 
-On your LLM server machine:
+### Option A: Ollama (Local Network)
 
-1. Download and install Ollama from [ollama.com](https://ollama.com)
+Run Ollama on any machine on the same network as the Pi for fast, private inference.
 
-2. Set environment variables so Ollama listens on all interfaces:
+**1. Install Ollama on your inference machine**
 
-   **Windows (System Properties → Environment Variables):**
-   ```
-   OLLAMA_HOST = 0.0.0.0:11434
-   OLLAMA_KEEP_ALIVE = -1
-   ```
-   `OLLAMA_KEEP_ALIVE = -1` keeps the model loaded in VRAM permanently (until Ollama restarts), eliminating cold-start latency.
+Download from [ollama.com](https://ollama.com) and install. Then allow connections from other devices by setting the bind address before starting:
 
-3. Restart Ollama (right-click system tray → Quit, then relaunch)
+- **Windows:** set `OLLAMA_HOST=0.0.0.0` in System Settings → Environment Variables, then restart Ollama. Also set `OLLAMA_KEEP_ALIVE=-1` to keep the model loaded in VRAM permanently.
+- **Mac:** `launchctl setenv OLLAMA_HOST "0.0.0.0"`, then restart Ollama from the menu bar.
+- **Linux:** edit `/etc/systemd/system/ollama.service`, add `Environment="OLLAMA_HOST=0.0.0.0"` under `[Service]`, then `sudo systemctl restart ollama`.
 
-4. Pull a model:
-   ```powershell
-   ollama pull gemma2:2b
-   ```
+**2. Pull a model**
 
-5. Verify it's accessible from the Pi:
-   ```bash
-   curl http://192.168.1.X:11434/api/tags
-   ```
+```bash
+ollama pull gemma2:2b
+```
 
-### Useful Ollama Commands
+**3. Allow port 11434 through the firewall**
 
-```powershell
+- **Windows (PowerShell as Admin):** `New-NetFirewallRule -DisplayName "Ollama" -Direction Inbound -Protocol TCP -LocalPort 11434 -Action Allow`
+- **Mac:** usually no change needed (macOS doesn't block outbound-initiated connections by default)
+- **Linux (ufw):** `sudo ufw allow 11434/tcp`
+- **Linux (firewalld):** `sudo firewall-cmd --permanent --add-port=11434/tcp && sudo firewall-cmd --reload`
+
+**4. Find the machine's local IP**
+
+- **Windows:** `ipconfig` → look for IPv4 address on your Wi-Fi or Ethernet adapter
+- **Mac/Linux:** `ifconfig` or `ip addr`
+
+**5. Configure in the app**
+
+Open **Settings → AI Provider**, enter `http://<local-ip>:11434`, and click Test Connection.
+
+**Recommended models for Ollama:**
+
+| Model | Notes |
+|---|---|
+| `gemma2:2b` | Fastest, good character consistency — recommended default |
+| `llama3.2:3b` | Richer responses, ~30% slower |
+| `phi3:mini` | Good instruction following, reasonable speed |
+| `mistral:7b-q4` | Best quality, 15–30s on Pi CPU; fine for slower-paced sessions |
+
+> Avoid models above 7B on Pi CPU — response times will break immersion.
+
+**Ollama context size:**
+
+Ollama defaults to 2048 tokens, which is too small for sessions that include campaign context, world entries, and conversation history. Set it in a Modelfile:
+
+```
+PARAMETER num_ctx 8192
+```
+
+Recommended values: 8192 (default), 16384 (large world lore), 4096 (minimum for slow hardware). See the [Ollama Modelfile docs](https://github.com/ollama/ollama/blob/main/docs/modelfile.md).
+
+**Useful Ollama commands:**
+
+```bash
 ollama list                     # list pulled models
 ollama ps                       # show loaded models (100% GPU = fully in VRAM)
 ollama pull gemma2:2b           # pull a model
 ollama rm modelname             # remove a model
 
 # Pre-warm model into VRAM
-curl http://localhost:11434/api/generate -d "{\"model\":\"gemma2:2b\",\"keep_alive\":-1,\"prompt\":\"\"}"
-
-# Stop Ollama service
-Stop-Service ollama
+curl http://localhost:11434/api/generate \
+  -d '{"model":"gemma2:2b","keep_alive":-1,"prompt":""}'
 ```
+
+---
+
+### Option B: Gemini (Google API)
+
+Gemini manages context server-side with very large windows (up to 1M tokens), so context size is never a concern. It produces more nuanced roleplay than small local models. The tradeoff is network latency, API rate limits on the free tier, and your conversation data leaving your local network.
+
+1. Get an API key from [Google AI Studio](https://aistudio.google.com/app/apikey)
+2. Open **Settings → AI Provider → Gemini**
+3. Paste your API key and select a model
+4. Click Test Connection
+
+**Recommended model:** `gemini-2.0-flash` — best speed/quality balance. The API key is stored locally and never exported in backups.
 
 ---
 
@@ -337,40 +352,76 @@ Open `http://npcai.local:8000` in a browser.
 
 ### Campaigns
 
-Create a campaign to group your NPCs and set shared world context. The active campaign's context is automatically injected into every NPC's system prompt.
+Create a campaign to group your NPCs and world context. One campaign is active at a time.
 
-- **Global Context** — describe the world, current quest, tone, factions, etc.
-- **World Knowledge** — specific facts NPCs can reference: locations, items, people, factions, lore
+- **Campaign Context** — 3–6 sentences describing the setting, current era, and world mood. Injected into every NPC's prompt on every turn. Keep it brief — it counts against your context budget.
+- **World Knowledge** — specific facts any NPC might know: locations, factions, items, lore. Each entry is a single short line (~20 words). Injected into every NPC's prompt.
 
 ### NPCs
 
 Create NPCs within a campaign. Each NPC has:
-- **Name** — display name used in conversation
-- **Personality** — system prompt defining voice, mannerisms, knowledge, and constraints
-- **Greeting** — first line spoken when a session starts
-- **Voice** — Piper voice model (one per NPC)
+
+- **Name** — display name in the UI and transcript
+- **Voice** — Piper voice model; multi-speaker voices show a speaker dropdown
+- **Greeting** — first line spoken when a session starts (also used for voice preview)
+- **System Prompt** — personality, knowledge, speech style, and constraints. Aim for 100–250 words.
+
+NPCs are stored as JSON files at `npc_profiles/{campaign_slug}/{npc_slug}.json`.
 
 ### Session
 
-Select an NPC and click **Start Session** to begin a voice conversation. The session page shows a live transcript. Use:
-- **Push-to-Talk** — hold spacebar (or the PTT button) while speaking
-- **Silence Detection** — speak naturally; recording stops automatically after 1.5s of silence
-- **Inject DM Note** — silently add context the NPC will incorporate into their next response
+Select an NPC and click **Start Session** to begin a voice conversation.
+
+**Input modes:**
+- **Push-to-Talk (PTT)** — hold Spacebar or the on-screen button while speaking. More reliable in noisy rooms; prevents the mic from picking up side conversations.
+- **Auto-detect** — speak naturally; recording stops after 1.5 seconds of silence. Best for solo play or quiet rooms.
+
+**During a session:**
+- **Mood control** — shifts the NPC's emotional tone without editing the prompt (Neutral / Friendly / Hostile / Nervous / Suspicious / Frightened)
+- **DM Inject** — type a private note and press Send (or Ctrl+Enter); the NPC incorporates it naturally in their next response without the players hearing. Examples: *"You now recognise this person as an old enemy"* or *"The player just showed you a royal seal"*
+- **NPC switcher** — click any NPC in the grid, or press number keys **1–9** to jump directly to an NPC. Each NPC maintains its own separate conversation history. Number key switching is blocked during recording/transcribing/thinking to prevent mid-turn races.
+- **Transcript** — all turns (player, NPC, DM notes) are displayed in real time and reconnect automatically if the WebSocket drops
+
+### Settings
+
+| Section | Options |
+|---|---|
+| **AI Provider** | Switch between Ollama (local) and Gemini; configure URL/model/key; Test Connection button |
+| **TTS** | Enable/disable streaming TTS |
+| **Audio** | Silence threshold (0.005–0.15); raise if background noise triggers false starts |
+| **Memory** | Memory Limit, History Window, Auto-summarize toggle |
+| **Backup & Restore** | Export all campaigns/NPCs/settings as JSON; import from backup |
+
+### Memory & Summarization
+
+Once an NPC accumulates more than the **Memory Limit** (default: 40 messages), the app compresses the oldest exchanges into a short summary using the LLM and injects it into the system prompt. Only the most recent **History Window** (default: 20 messages) are sent verbatim. This gives NPCs indefinite memory without growing the context window unboundedly.
+
+The summary is visible on each NPC's Memory page with a purple border at the top. Messages already covered by the summary are dimmed.
+
+**Tuning memory:**
+- Faster models or smaller context: lower Memory Limit to 20, History Window to 10
+- Richer sessions: raise Memory Limit to 60, History Window to 30
+- Disable Auto-summarize for manual control
+
+### Streaming TTS
+
+When enabled, the NPC begins speaking the first sentence while the rest of the response is still being generated. This cuts time-to-first-word from ~5–10s to ~3–5s. Enabled in **Settings → TTS**.
 
 ---
 
 ## NPC Profile Format
-
-NPCs are stored as JSON files at `npc_profiles/{campaign_slug}/{npc_slug}.json`:
 
 ```json
 {
   "name": "Gareth",
   "system_prompt": "You are Gareth, a grumpy dwarf innkeeper at the Rusty Flagon tavern in the town of Millhaven. You are suspicious of strangers, obsessive about keeping your tavern orderly, and secretly very lonely. You have a soft spot for anyone who compliments your ale. You know local town gossip but don't give information up easily. Keep all responses to 1-2 short sentences. Speak in a gruff, colorful manner.",
   "greeting": "Aye, what do ye want? I'm a busy dwarf.",
-  "voice": "voices/en_US-ryan-high.onnx"
+  "voice": "voices/en_US-ryan-high.onnx",
+  "speaker": 0
 }
 ```
+
+The `speaker` field is only needed for multi-speaker voice models (e.g. `vctk`, `libritts`, `arctic`). The UI auto-detects multi-speaker voices and shows a named dropdown.
 
 ---
 
@@ -378,8 +429,8 @@ NPCs are stored as JSON files at `npc_profiles/{campaign_slug}/{npc_slug}.json`:
 
 ```
 dnd-npc-ai/
-├── server.py              ← FastAPI web server + WebSocket + all API routes
-├── pipeline.py            ← Core pipeline: STT / LLM / TTS / audio / SQLite
+├── server.py              ← FastAPI web server, WebSocket, all API routes
+├── pipeline.py            ← STT / LLM / TTS / audio recording / SQLite
 ├── pipeline_service.py    ← Background thread wrapper around pipeline
 ├── setup_models.py        ← Pre-download Whisper and Piper voice models
 ├── run.sh                 ← Production start script (no --reload)
@@ -391,21 +442,32 @@ dnd-npc-ai/
 │   ├── en_US-ryan-high.onnx.json
 │   └── ...
 ├── memory/
-│   └── conversations.db   ← SQLite, auto-created on first run
+│   └── conversations.db   ← SQLite (WAL mode), auto-created on first run
 ├── templates/             ← Jinja2 HTML templates
-├── static/                ← CSS and static assets
-└── venv/                  ← Python virtual environment
+│   ├── base.html
+│   ├── session.html
+│   ├── npcs.html
+│   ├── campaigns.html
+│   ├── campaign.html
+│   ├── settings.html
+│   ├── faq.html
+│   ├── npc_history.html
+│   └── partials/
+└── static/                ← CSS
 ```
 
 ---
 
 ## Environment Variables
 
+These can be set in `~/.bashrc` for permanent configuration. All values can also be changed at runtime via the Settings UI.
+
 | Variable | Default | Description |
 |---|---|---|
 | `OLLAMA_URL` | `http://192.168.68.71:11434` | Ollama server address |
 | `OLLAMA_MODEL` | `gemma2:2b` | LLM model name |
 | `WHISPER_MODEL` | `base` | Whisper model size (`base`, `small`, `medium`) |
+| `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` | Gemini OpenAI-compat endpoint (override for proxies) |
 
 ---
 
@@ -414,26 +476,52 @@ dnd-npc-ai/
 | Configuration | Time to first spoken word |
 |---|---|
 | Pi CPU only, Gemma 2 2B | ~6–10s |
-| Windows GPU + Pi audio, Gemma 2 2B (model warm) | ~5–8s |
-| With streaming TTS enabled | ~3–5s |
+| Windows/Mac GPU + Pi audio, Gemma 2 2B (model warm) | ~5–8s |
+| Gemini 2.0 Flash + Pi audio | ~4–6s |
+| Any of the above with streaming TTS | ~3–5s |
 | With Raspberry Pi AI HAT+ (Hailo-8L NPU) | ~3–4s |
-
-**Streaming TTS** (enabled in Settings) starts playing audio before the full LLM response is generated — the NPC speaks the first sentence while the rest is still being generated. Recommended for longer NPC responses.
 
 ---
 
-## Tuning Notes
+## Best Practices
 
-- **Silence threshold** — if the mic triggers on background noise (fan, chatter), raise `SILENCE_THRESHOLD` in `pipeline.py` from `0.02` to `0.03`–`0.05`
-- **Whisper model size** — `base` is the default. `small` improves accuracy for accented speech at the cost of ~2× STT latency on the Pi
-- **Model warm-up** — set `OLLAMA_KEEP_ALIVE=-1` on the server so the model stays in VRAM between sessions; first response after a cold start will be slow
-- **WebSocket 400 errors** — always use `run.sh` (not `uvicorn ... --reload`) in production; the reload watcher interferes with WebSocket handshakes
+The full FAQ is available at **Settings → FAQ** (or `/faq`) in the running app. Key highlights:
+
+**NPC System Prompts**
+- Aim for **100–250 words**. Cover: who they are, how they speak, what they want, what they know, and what they won't reveal.
+- Lead with voice and personality, not backstory paragraphs.
+- Include 2–3 speech quirks: *"You speak in rhetorical questions. You never curse."*
+- Specify what the NPC does *not* know — this prevents confident hallucination.
+
+**Campaign Context**
+- Keep it to **3–6 sentences**: setting, current era, world mood. Think of it as the back-cover blurb.
+- Do not put NPC-specific secrets or plot details here — it's sent to every NPC on every turn.
+
+**World Knowledge**
+- Keep each entry under **20 words**. Facts only — no essays.
+- Aim for **under 30 entries** per campaign with a 7B or smaller model.
+- NPC-specific lore goes in the **system prompt**, not world entries.
+
+**Audio**
+- Use **Push-to-Talk** in noisy rooms; **Auto-detect** for solo/quiet play.
+- If auto-detect fires on background noise, raise the **Silence Threshold** in Settings → Audio.
+
+---
+
+## Backup and Restore
+
+Use **Settings → Backup & Restore** to export all campaigns, NPCs, and settings as a JSON file. Import restores from that file; existing records with matching slugs are overwritten. API keys are never exported.
+
+For a full backup including voice files:
+
+```bash
+scp -r pi@npcai.local:~/dnd-npc-ai/memory ./backup-memory
+scp -r pi@npcai.local:~/dnd-npc-ai/npc_profiles ./backup-profiles
+```
 
 ---
 
 ## Upgrading
-
-When pulling new code, restart the service:
 
 ```bash
 cd ~/dnd-npc-ai
@@ -445,94 +533,33 @@ The database schema auto-migrates on startup — no manual SQL needed.
 
 ---
 
-## Backup and Restore
-
-Use the **Settings → Backup & Restore** panel in the web UI to export all campaigns, NPCs, and settings as a single JSON file. Import restores from that file; existing records with matching slugs are overwritten.
-
-For a full backup including voice files:
-
-```bash
-scp -r pi@npcai.local:~/dnd-npc-ai/memory ./backup-memory
-scp -r pi@npcai.local:~/dnd-npc-ai/npc_profiles ./backup-profiles
-```
-
----
-
 ## Roadmap
 
-### Long-term Memory Summarization
+### Wake Word Detection
 
-**Problem:** NPCs only see the last 10 conversation turns. After a long session the oldest context is silently dropped, and NPCs lose memory of things players told them earlier.
+Run [OpenWakeWord](https://github.com/dscripka/openWakeWord) passively on the Pi, listening for a per-NPC trigger phrase (e.g. "Hey Gareth"). On detection, the pipeline automatically starts a session for that NPC. A GPIO LED indicates listening/active state without needing a screen.
 
-**Plan:** A background job that runs after each session (or when the history for an NPC exceeds a threshold) compresses old conversation turns into a summary paragraph using the LLM. The summary is stored per-NPC and injected into the system prompt ahead of the recent turns. This gives NPCs effectively unlimited long-term memory without blowing up the context window.
-
-**Storage:** Add a `summaries` table to the SQLite DB (`npc_name`, `campaign_slug`, `summary`, `covers_through_id`). The pipeline loader checks for an existing summary and prepends it to the system prompt.
+- OpenWakeWord runs at ~2–5% CPU in passive mode
+- Custom wake words can be trained from ~20 audio samples per word
+- GPIO button fallback for noisy environments (`RPi.GPIO` or `gpiozero`)
 
 ---
 
 ### NPC-to-NPC Scene Awareness
 
-**Problem:** When multiple NPCs are active in the same scene, each has no knowledge of what's being said to the others. A player can tell one NPC something and a different NPC at the same table will have no awareness of it.
-
-**Plan:** A shared "scene context" object in `pipeline_service.py` that accumulates recent exchanges across all active NPCs in the same campaign. Each NPC's system prompt receives a short injected block — "Others present: Mira the herbalist, Gareth the innkeeper. Recent scene: [player] asked Mira about the missing shipment." — before their turn to respond.
-
-**DM control:** The DM Console session page gets a "Scene Mode" toggle that activates cross-NPC awareness for the current campaign session.
-
----
-
-### Wake Word Detection
-
-**Problem:** Starting a session currently requires navigating the web UI. At the table this breaks immersion and requires someone to be at a screen.
-
-**Plan:** Run [OpenWakeWord](https://github.com/dscripka/openWakeWord) passively on the Pi, listening for a per-NPC trigger phrase (e.g. "Hey Gareth"). On detection, the pipeline automatically starts a session for that NPC. A GPIO LED indicates listening/active state without needing a screen.
-
-**Fallback:** A physical push-to-talk button wired to a Pi GPIO pin — more reliable in noisy environments and requires no always-on STT.
-
-**Implementation notes:**
-- OpenWakeWord runs near-zero CPU (~2–5%) in passive mode
-- Custom wake words can be trained from ~20 audio samples per word
-- GPIO button requires `RPi.GPIO` or `gpiozero` package
-
----
-
-### Quick NPC Switcher
-
-**Problem:** Switching between NPCs mid-scene requires navigating back to the NPC list, selecting a new NPC, and starting a new session — breaking the flow at the table.
-
-**Plan:** A persistent switcher panel on the session page showing all NPCs in the active campaign as large tap targets. Selecting one ends the current session and immediately starts the new one, with the greeting playing automatically. Designed for touchscreen use (tablet on the table).
-
-**Keyboard shortcut:** Number keys 1–9 map to the first 9 NPCs in the campaign for keyboard-driven switching.
-
----
-
-### Mood and State Overrides
-
-**Problem:** The pipeline has mood scaffolding (`neutral`, `friendly`, `hostile`, etc.) but there is no UI surface to push a mood change mid-conversation.
-
-**Plan:** A DM panel on the session page with quick-tap mood buttons (Calm / Nervous / Angry / Frightened / Friendly / Suspicious). Selecting one injects a silent system-level note into the NPC's context — "You have just been threatened and are now visibly frightened" — without interrupting the conversation flow. The mood resets to neutral at session end unless the DM pins it.
-
-**Extension:** Persistent state flags on the NPC profile (e.g. "has been bribed", "knows the players killed the mayor") that survive across sessions and are automatically injected into the system prompt.
+When multiple NPCs are active, each has no knowledge of what's being said to the others. A "scene context" object would accumulate recent exchanges across all active NPCs in the same campaign and inject a short summary block into each NPC's context before their turn to respond.
 
 ---
 
 ### Session Transcript Export
 
-**Problem:** After a good session, the conversation log lives only in the SQLite database with no easy way to review or share it.
-
-**Plan:** A "Export Transcript" button on the session history page that generates a formatted PDF or plain-text file. Each entry shows the timestamp, speaker (player / NPC name), and content. Optional: include the campaign context and NPC system prompt as a header for archival purposes.
-
-**Format options:** Plain text (`.txt`), Markdown (`.md`), or formatted PDF via `reportlab` or `weasyprint`.
+A "Export Transcript" button on the session history page that generates a formatted plain-text or Markdown file, suitable for session notes or archival.
 
 ---
 
 ### Raspberry Pi AI HAT+ Support
 
-**Problem:** STT (Whisper `base`) takes 4–8 seconds on the Pi 5 CPU, which is the single largest source of latency in the pipeline.
+The [Raspberry Pi AI HAT+](https://www.raspberrypi.com/products/ai-hat/) adds a Hailo-8L NPU (13 TOPS) via the Pi 5's PCIe FFC connector. Whisper compiled for the Hailo Model Zoo runs at ~1–2s per transcription, cutting pipeline latency roughly in half.
 
-**Plan:** The [Raspberry Pi AI HAT+](https://www.raspberrypi.com/products/ai-hat/) adds a Hailo-8L NPU (13 TOPS) via the Pi 5's PCIe FFC connector. Whisper compiled for the Hailo Model Zoo runs at ~1–2s per transcription, cutting pipeline latency roughly in half.
-
-**Implementation notes:**
-- Install HailoRT runtime on the Pi
-- Recompile Whisper for Hailo using the Hailo Model Zoo toolchain
-- No changes to `server.py` or the pipeline logic — only the STT call in `pipeline_service.py` needs to be rerouted
 - Estimated latency with AI HAT+ + streaming TTS + warm GPU: **~2–3s** to first spoken word
+- No changes to `server.py` or pipeline logic — only the STT call in `pipeline_service.py` needs rerouting

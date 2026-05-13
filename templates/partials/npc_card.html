@@ -15,7 +15,7 @@
             hx-delete="/api/npcs/{{ slug }}"
             hx-target="#npc-{{ slug }}"
             hx-swap="outerHTML"
-            hx-confirm="Delete {{ npc.name }}? This cannot be undone.">Delete</button>
+            hx-confirm="Delete {{ npc.name }}? All conversation history and memory summaries will also be permanently deleted.">Delete</button>
   </div>
   {% if other_campaigns %}
   <div class="copy-npc-row">

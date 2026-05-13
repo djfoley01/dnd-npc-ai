@@ -36,6 +36,7 @@
   const statusEl   = document.getElementById('status-indicator');
 
   let ws, wsRetryDelay = 1000, _wsScheduled = false;
+  let currentStatus = '';
 
   function connectWs() {
     _wsScheduled = false;
@@ -61,6 +62,7 @@
     recording:       '🔴 Recording...',
     transcribing:    '🔄 Transcribing...',
     thinking:        '💭 Thinking...',
+    summarizing:     '🧠 Summarizing memory...',
     loading:         '⏳ Loading NPC...',
     loading_whisper: '⏳ Loading Whisper...',
     ready:           '✓ Ready',
@@ -81,6 +83,7 @@
     }
 
     if (msg.type === 'status') {
+      currentStatus = msg.data;
       statusEl.textContent = STATUS_LABELS[msg.data] || msg.data;
       const activeStates = ['ready', 'listening', 'ptt_ready'];
       statusEl.className = 'status-badge' + (activeStates.includes(msg.data) ? ' active' : '');
@@ -104,11 +107,19 @@
   function sendInject() {
     const text = document.getElementById('inject-text').value.trim();
     if (!text) return;
+    const btn = document.getElementById('inject-btn');
     fetch('/api/session/inject', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({message: text}),
-    });
+    }).then(r => {
+      if (r.status === 503) {
+        const orig = btn.textContent;
+        btn.textContent = '⚠ Queue full — try again';
+        btn.disabled = true;
+        setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2500);
+      }
+    }).catch(() => {});
     document.getElementById('inject-text').value = '';
   }
 
@@ -147,6 +158,9 @@
     }
     const num = parseInt(e.key);
     if (num >= 1 && num <= 9) {
+      // Block switching while the pipeline is mid-turn to avoid a race
+      const busyStates = ['recording', 'transcribing', 'thinking', 'summarizing'];
+      if (busyStates.includes(currentStatus)) return;
       // Query all buttons (including active/disabled) so key numbers match badge numbers
       const btns = document.querySelectorAll('.npc-switch-btn');
       const btn = btns[num - 1];

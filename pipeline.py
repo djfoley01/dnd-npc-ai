@@ -123,14 +123,17 @@ def speak(text, voice_model, speaker=None):
         cmd = [sys.executable, "-m", "piper", "--model", voice_model, "--output_file", tmp_path]
         if speaker is not None:
             cmd += ["--speaker", str(speaker)]
-        result = subprocess.run(cmd, input=text.encode(), capture_output=True)
+        try:
+            result = subprocess.run(cmd, input=text.encode(), capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return
         if result.returncode != 0:
             return  # Piper failed; skip playback silently
 
         _prepend_silence(tmp_path, PLAYBACK_LEAD_SILENCE_MS)
 
         player = "afplay" if platform.system() == "Darwin" else "aplay"
-        subprocess.run([player, tmp_path], capture_output=True)
+        subprocess.run([player, tmp_path], capture_output=True, timeout=60)
     finally:
         if os.path.exists(tmp_path):
             os.unlink(tmp_path)
@@ -157,7 +160,10 @@ def _generate_wav_bytes(text: str, voice_model: str, speaker=None, silence_ms: i
         cmd = [sys.executable, "-m", "piper", "--model", voice_model, "--output_file", tmp]
         if speaker is not None:
             cmd += ["--speaker", str(speaker)]
-        result = subprocess.run(cmd, input=text.encode(), capture_output=True)
+        try:
+            result = subprocess.run(cmd, input=text.encode(), capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return None
         if result.returncode != 0:
             return None
         if silence_ms > 0:
@@ -208,7 +214,7 @@ def ask_npc_streaming(system_prompt: str, history: list, user_message: str,
                 yield token
 
 
-def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None) -> str:
+def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None, stop_event=None) -> str:
     """Play TTS sentence-by-sentence while tokens stream in.
 
     Producer thread accumulates tokens → sentences → WAV bytes and puts them in a
@@ -225,10 +231,14 @@ def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None) -> st
             buffer = ""
             first = True
             for token in token_gen:
+                if stop_event and stop_event.is_set():
+                    return  # finally still runs
                 all_tokens.append(token)
                 buffer += token
                 sentences, buffer = _extract_sentences(buffer)
                 for sentence in sentences:
+                    if stop_event and stop_event.is_set():
+                        return
                     wav = _generate_wav_bytes(
                         sentence, voice, speaker,
                         silence_ms=PLAYBACK_LEAD_SILENCE_MS if first else 0,
@@ -236,7 +246,7 @@ def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None) -> st
                     if wav:
                         play_q.put((wav, sentence))
                         first = False
-            if buffer.strip():
+            if not (stop_event and stop_event.is_set()) and buffer.strip():
                 wav = _generate_wav_bytes(
                     buffer.strip(), voice, speaker,
                     silence_ms=PLAYBACK_LEAD_SILENCE_MS if first else 0,
@@ -251,17 +261,31 @@ def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None) -> st
     prod = threading.Thread(target=producer, daemon=True)
     prod.start()
 
+    cancelled = False
     while True:
         item = play_q.get()
         if item is None:
+            break
+        if stop_event and stop_event.is_set():
+            cancelled = True
             break
         wav, sentence = item
         if on_sentence:
             on_sentence(sentence)
         _play_wav_bytes(wav)
 
-    prod.join()
-    if _exc:
+    if cancelled:
+        # Drain remaining items so producer can unblock from play_q.put()
+        while True:
+            try:
+                remaining = play_q.get(timeout=0.5)
+                if remaining is None:
+                    break
+            except _queue.Empty:
+                break
+
+    prod.join(timeout=5)
+    if _exc and not cancelled:
         raise _exc[0]
     return "".join(all_tokens)
 
@@ -273,6 +297,7 @@ def init_db():
     MEMORY_DB.parent.mkdir(exist_ok=True)
     conn = sqlite3.connect(MEMORY_DB)
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS messages (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -387,6 +412,21 @@ def get_messages_for_summary(conn, npc_name: str, campaign_slug: str | None,
     return [{"role": r[1], "content": r[2]} for r in to_summarize], to_summarize[-1][0]
 
 
+def _gemini_post_with_retry(url: str, headers: dict, payload: dict,
+                             timeout: int = 60, retries: int = 2) -> requests.Response:
+    """POST to a Gemini endpoint, retrying up to `retries` times on HTTP 429."""
+    import time
+    for attempt in range(retries + 1):
+        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code == 429 and attempt < retries:
+            time.sleep(2.0 * (attempt + 1))
+            continue
+        resp.raise_for_status()
+        return resp
+    resp.raise_for_status()
+    return resp
+
+
 def build_summary(messages: list[dict], existing_summary: str | None,
                   npc_name: str, ollama_url: str, model: str,
                   provider: str = "ollama", gemini_api_key: str = "",
@@ -417,13 +457,11 @@ def build_summary(messages: list[dict], existing_summary: str | None,
     )
     user_msg = [{"role": "user", "content": prompt}]
     if provider == "gemini" and gemini_api_key:
-        response = requests.post(
+        response = _gemini_post_with_retry(
             f"{GEMINI_BASE_URL}/chat/completions",
             headers={"Authorization": f"Bearer {gemini_api_key}"},
-            json={"model": gemini_model, "stream": False, "messages": user_msg},
-            timeout=60,
+            payload={"model": gemini_model, "stream": False, "messages": user_msg},
         )
-        response.raise_for_status()
         data = response.json()
         choices = data.get("choices")
         if not choices:

@@ -7,6 +7,7 @@ from faster_whisper import WhisperModel
 from pipeline import (
     MODEL,
     OLLAMA_URL,
+    SILENCE_THRESHOLD,
     WHISPER_MODEL,
     ask_gemini,
     ask_gemini_streaming,
@@ -38,6 +39,7 @@ class PipelineService:
         self._ptt_stop = threading.Event()
         self._whisper = None
         self._whisper_lock = threading.Lock()
+        self._generation = 0  # incremented each start(); threads check this before updating shared state
         self.active_npc: str | None = None
         self.active_npc_slug: str | None = None
         self.campaign_slug: str | None = None
@@ -53,7 +55,7 @@ class PipelineService:
         self.provider = "ollama"
         self.gemini_api_key = ""
         self.gemini_model = "gemini-2.0-flash"
-        self.silence_threshold = 0.02
+        self.silence_threshold = SILENCE_THRESHOLD
 
     def preload_whisper(self):
         """Load the Whisper model in the background so the first session starts instantly."""
@@ -71,9 +73,11 @@ class PipelineService:
         self._ptt_start.clear()
         self._ptt_stop.clear()
         self.campaign_slug = campaign_slug
+        self._generation += 1
+        gen = self._generation
         self._thread = threading.Thread(
             target=self._run,
-            args=(npc_name, campaign_context, world_entries or [], campaign_slug),
+            args=(npc_name, campaign_context, world_entries or [], campaign_slug, gen),
             daemon=True,
         )
         self._thread.start()
@@ -220,7 +224,8 @@ class PipelineService:
                     prompt, history, user_text,
                     ollama_url=self.ollama_url, model=self.model,
                 )
-            return speak_streaming(token_gen, voice, speaker, on_sentence=on_sentence)
+            return speak_streaming(token_gen, voice, speaker, on_sentence=on_sentence,
+                                   stop_event=self._stop)
         else:
             if self.provider == "gemini":
                 response = ask_gemini(
@@ -278,7 +283,7 @@ class PipelineService:
         return summary_text, summary_after_id, system_prompt
 
     def _run(self, npc_name: str, campaign_context: str, world_entries: list,
-             campaign_slug: str | None):
+             campaign_slug: str | None, generation: int = 0):
         # npc_name is the file slug (stem), not the display name.
         # All DB operations use npc_name (slug) so history survives display-name renames.
         conn = None
@@ -384,11 +389,15 @@ class PipelineService:
         except Exception as exc:
             self._emit("error", str(exc))
         finally:
-            self.is_running = False
-            self.active_npc = None
-            self.active_npc_slug = None
-            self.campaign_slug = None
-            self.mood = "neutral"
-            self.ptt_mode = False
+            # Only clear shared UI state if we're still the current session.
+            # If a newer session was started while we were winding down, leave
+            # its state intact.
+            if self._generation == generation:
+                self.is_running = False
+                self.active_npc = None
+                self.active_npc_slug = None
+                self.campaign_slug = None
+                self.mood = "neutral"
+                self.ptt_mode = False
             if conn:
                 conn.close()

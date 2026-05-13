@@ -2,34 +2,27 @@
 
 ## Overview
 
-A fully offline (or local network) AI system that brings D&D NPCs to life through two-way voice conversation. Players speak to NPCs, the system transcribes their speech, generates an in-character response via an LLM, and speaks the response back using a unique voice per NPC. The system maintains persistent conversation memory across sessions.
+A local AI voice assistant for tabletop D&D that brings NPCs to life through two-way voice conversation. Players speak, the system transcribes via faster-whisper, generates an in-character response via Ollama or Gemini, and speaks back using Piper TTS with a per-NPC voice. Conversation history and long-term memory summaries persist across sessions in SQLite.
+
+The DM Console is a FastAPI + HTMX web app served from the Pi and accessed in-browser. All pipeline work (STT, TTS, LLM calls) runs in a background thread managed by `PipelineService`.
 
 ---
 
-## Hardware Setup
+## Hardware
 
 ### Current Development Machine
-- **MacBook Air M1** — used for development and testing
-- Same ARM64 architecture as the Pi, so code transfers cleanly
+- **MacBook Air M1** — development and testing
+- Same ARM64 architecture as the Pi; code transfers cleanly
 
-### Target Production Hardware (not yet set up)
-- **Raspberry Pi 5 8GB** — runs the audio pipeline (STT + TTS + pipeline logic)
-- **Official Pi 5 Active Cooler** — mandatory, clips to board directly
-- **Official Pi 5 USB-C 27W PSU**
-- **128GB A2 microSD** (Samsung Pro Endurance or SanDisk Extreme)
-- **Official Pi 5 Case**
-- **Fifine K669B USB Microphone**
-- **UGREEN USB Audio Adapter** (Pi's built-in 3.5mm is noisy)
-- **Small powered speaker**
-- OS: **Raspberry Pi OS Lite 64-bit (Bookworm)** — no desktop, SSH only
+### Target Production Hardware
+- **Raspberry Pi 5 8GB** — audio pipeline (STT + TTS + web server)
+- **Fifine K669B USB Microphone**, **UGREEN USB Audio Adapter**, powered speaker
+- **Raspberry Pi OS Lite 64-bit (Bookworm)** — headless, SSH only
 
 ### LLM Server
-- **Windows laptop** — Intel i7-10750H, 16GB RAM, NVIDIA GTX 1650 Ti (4GB VRAM)
-- Runs **Ollama** listening on `0.0.0.0:11434`
-- Connected on the same local WiFi network as the Pi
-- Environment variables set on Windows:
-  - `OLLAMA_HOST = 0.0.0.0:11434`
-  - `OLLAMA_KEEP_ALIVE = -1` (model stays loaded permanently until Ollama restarts)
+- Any machine on the same LAN running Ollama, or Google Gemini via API key
+- Development uses a Windows laptop (GTX 1650 Ti, 4GB VRAM) running Ollama at `192.168.68.71:11434`
+- `OLLAMA_KEEP_ALIVE=-1` keeps the model in VRAM permanently
 
 ---
 
@@ -38,44 +31,39 @@ A fully offline (or local network) AI system that brings D&D NPCs to life throug
 ```
 [Player speaks]
       ↓
-Silence detection (energy threshold)
+Silence detection (energy RMS threshold) or Push-to-Talk
       ↓
-faster-whisper (STT) — runs on Pi / MacBook
+faster-whisper (STT) — Pi / MacBook CPU
       ↓
-HTTP POST → Ollama API on Windows machine (:11434)
+  ┌─────────────────────────────────────┐
+  │  LLM Provider (runtime-switchable)  │
+  │  • Ollama  POST /api/chat           │
+  │  • Gemini  OpenAI-compat endpoint   │
+  └─────────────────────────────────────┘
       ↓
-Piper TTS — runs on Pi / MacBook
+Piper TTS subprocess → WAV file → aplay / afplay
       ↓
 [NPC speaks through speaker]
       ↓
-SQLite (conversation memory persisted per NPC)
+SQLite: messages + npc_summaries tables (WAL mode)
 ```
-
-The Pi handles all audio (microphone in, speaker out) and pipeline logic. The Windows machine handles all LLM inference. They communicate over local WiFi via the Ollama REST API.
 
 ---
 
 ## Software Stack
 
-| Component | Library / Tool | Purpose |
-|---|---|---|
-| STT | `faster-whisper` (base model) | Speech to text |
-| LLM | `Ollama` + `gemma2:2b` | NPC response generation |
-| TTS | `piper-tts` | Text to speech |
-| Audio I/O | `sounddevice` | Mic recording and playback |
-| Memory | `sqlite3` (stdlib) | Persistent conversation history |
-| HTTP | `requests` | Ollama API calls |
-| Audio processing | `numpy` | RMS silence detection |
-
-### Python Environment
-- **Python 3.11** (3.14 is too new — packages lack wheels)
-- Virtual environment at `venv/`
-- Installed packages: `faster-whisper sounddevice numpy requests piper-tts`
-
-### Model Choice
-- **gemma2:2b** — chosen over phi3:mini because it fits entirely in the 1650 Ti's 4GB VRAM (phi3:mini partially offloads to CPU and runs slower)
-- Benchmarked at ~80 tokens/sec on the Windows machine when model is warm
-- Whisper `base` model used for STT — good accuracy/speed tradeoff
+| Component | Library / Tool |
+|---|---|
+| STT | `faster-whisper` (Whisper `base` model) |
+| LLM | Ollama (`/api/chat`) **or** Gemini (OpenAI-compat) |
+| TTS | `piper-tts` (subprocess) |
+| Web server | `FastAPI` + `uvicorn` |
+| Frontend | `HTMX` + Jinja2 templates + vanilla JS |
+| Real-time events | WebSocket (FastAPI) |
+| Audio I/O | `sounddevice` (stream in 100ms chunks) |
+| Conversation memory | SQLite stdlib — WAL mode, `busy_timeout=5000` |
+| Audio processing | `numpy` (RMS silence detection) |
+| HTTP | `requests` (Ollama + Gemini API calls) |
 
 ---
 
@@ -83,20 +71,154 @@ The Pi handles all audio (microphone in, speaker out) and pipeline logic. The Wi
 
 ```
 dnd-npc-ai/
-├── pipeline.py              ← Main voice conversation loop
+├── pipeline.py            ← Audio, STT, LLM calls, TTS, SQLite helpers
+├── pipeline_service.py    ← Background thread wrapper; manages state visible to server.py
+├── server.py              ← FastAPI app: all routes, WebSocket, lifespan
+├── setup_models.py        ← Pre-download Whisper + Piper voice files
+├── run.sh                 ← uvicorn without --reload (required for correct WS behaviour)
 ├── npc_profiles/
-│   └── gareth.json          ← Example NPC profile
+│   └── {campaign_slug}/
+│       └── {npc_slug}.json   ← NPC data (name, voice, greeting, system_prompt, speaker?)
 ├── voices/
-│   ├── en_US-lessac-medium.onnx
-│   ├── en_US-lessac-medium.onnx.json
-│   ├── en_US-ryan-high.onnx
-│   ├── en_US-ryan-high.onnx.json
-│   ├── en_GB-alan-medium.onnx
-│   └── en_GB-alan-medium.onnx.json
+│   ├── *.onnx              ← Piper voice models
+│   └── *.onnx.json         ← Voice config (includes speaker_id_map for multi-speaker voices)
 ├── memory/
-│   └── conversations.db     ← SQLite DB, auto-created on first run
-└── venv/                    ← Python virtual environment
+│   └── conversations.db    ← SQLite, auto-created; messages + npc_summaries + campaign tables
+├── templates/              ← Jinja2 templates
+│   ├── base.html
+│   ├── session.html        ← Main session page (WS, transcript, PTT, NPC switcher)
+│   ├── npcs.html           ← NPC list + create form
+│   ├── campaigns.html
+│   ├── campaign.html       ← Campaign detail (context, world knowledge)
+│   ├── settings.html       ← All settings (provider, TTS, audio, memory, backup)
+│   ├── faq.html            ← Best practices and FAQ
+│   ├── npc_history.html    ← Per-NPC conversation history + memory summary
+│   └── partials/
+│       ├── session_controls.html
+│       ├── npc_card.html
+│       ├── npc_form.html
+│       ├── campaign_card.html
+│       └── world_entry_row.html
+└── static/
+    └── style.css
 ```
+
+---
+
+## Key Files in Detail
+
+### `pipeline.py`
+
+Core functions — all stateless, called by `PipelineService`:
+
+- `record_until_silence(stop_event, silence_threshold)` — streams mic in 100ms chunks, stops after 1.5s of silence below threshold
+- `record_ptt(ptt_stop, stop_event)` — records until ptt_stop event fires
+- `speak(text, voice_model, speaker)` — Piper subprocess → WAV → aplay/afplay
+- `speak_streaming(token_gen, voice, speaker, on_sentence, stop_event)` — producer/consumer: producer runs Piper on each sentence as tokens arrive; consumer plays each WAV; stop_event drains queue cleanly
+- `ask_npc(system_prompt, history, user_message, ollama_url, model)` — Ollama `/api/chat`
+- `ask_npc_streaming(...)` — Ollama streaming; yields tokens
+- `ask_gemini(system_prompt, history, user_message, api_key, model)` — Gemini OpenAI-compat; guards `choices` key
+- `ask_gemini_streaming(...)` — Gemini SSE streaming; breaks on `finish_reason`
+- `build_summary(messages, existing_summary, npc_name, ...)` — LLM call to compress old history; dispatches to Gemini or Ollama; uses `_gemini_post_with_retry` for 429 backoff
+- `init_db()` — creates DB + tables + WAL + busy_timeout=5000
+- `load_history / save_message / load_summary / save_summary / count_messages_since / get_messages_for_summary`
+- `load_npc(name, campaign_slug)` — reads `npc_profiles/{campaign_slug}/{name}.json`
+
+Configuration constants (all overridable via env vars):
+```python
+OLLAMA_URL      = os.environ.get("OLLAMA_URL", "http://192.168.68.71:11434")
+MODEL           = os.environ.get("OLLAMA_MODEL", "gemma2:2b")
+WHISPER_MODEL   = os.environ.get("WHISPER_MODEL", "base")
+GEMINI_BASE_URL = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+SILENCE_THRESHOLD     = 0.02
+SILENCE_DURATION      = 1.5
+MAX_RECORDING_SECONDS = 30
+```
+
+---
+
+### `pipeline_service.py`
+
+`PipelineService` runs the conversation loop in a daemon thread and exposes safe methods for `server.py` to call from async context.
+
+**State fields (read by server.py for UI):**
+- `is_running`, `active_npc`, `active_npc_slug`, `campaign_slug`
+- `ptt_mode`, `mood`, `streaming_tts`, `provider`
+- `ollama_url`, `model`, `gemini_api_key`, `gemini_model`
+- `memory_limit`, `history_window`, `auto_summarize`, `silence_threshold`
+- `_generation` — incremented on each `start()`; threads check this in `finally` before clearing shared state, preventing a lagging old thread from clobbering a new session
+
+**Key methods:**
+- `start(npc_name, campaign_context, world_entries, campaign_slug)` — stops any existing thread, increments generation, starts new thread
+- `stop()` — sets `_stop` event; thread checks this in main loop
+- `inject(message)` — puts message on `_inject` queue (maxsize=20); returns False if full
+- `ptt_start() / ptt_stop()` — fire PTT events
+- `set_provider(provider, api_key=None, model=None)` — `None` sentinels mean "keep existing value"
+- `set_memory(limit, window, enabled)`
+- `set_silence_threshold(value)` — clamps to [0.001, 0.5]
+- `preload_whisper()` — loads Whisper model in background at startup
+
+**Thread lifecycle:**
+1. `_run()` called with `(npc_name, campaign_context, world_entries, campaign_slug, generation)`
+2. Loads NPC, opens DB, loads memory summary, builds system prompt
+3. Speaks greeting
+4. Main loop: check inject queue → PTT or auto-detect → transcribe → generate response → save → maybe summarize
+5. `finally`: only resets shared state if `self._generation == generation`
+
+**Memory flow:**
+- `load_summary()` → prepend to system prompt
+- After each turn: `_run_summarize()` → `_maybe_summarize()` → `build_summary()` if count > memory_limit
+- `save_summary()` stores compressed text + `covers_through_id`
+- `load_history()` uses `after_id=summary_after_id` to skip summarized messages
+
+---
+
+### `server.py`
+
+FastAPI app. Key sections:
+
+**DB helpers:**
+- `get_db()` — `sqlite3.connect` + WAL + `busy_timeout=5000` + `Row` factory
+- `ensure_tables()` — creates all tables; adds missing columns for schema upgrades
+- `_migrate()` — seeds default campaign; moves root-level NPC files into campaign dirs; backfills campaign_slug; migrates display-name → slug in messages
+
+**Security helpers:**
+- `_safe_npc_slug(raw)` — `re.sub(r"[^a-z0-9_]", "_", ...)` 
+- `_resolve_npc_path(campaign_slug, npc_slug)` — sanitizes both slugs; resolves path; raises 400 if outside campaign dir
+- `_npc_from_form(form)` — validates voice against installed `.onnx` files before accepting
+
+**WebSocket / event streaming:**
+- `_recent_events: list[dict]` — rolling buffer of last 60 events
+- `_broadcast_events()` — async task; drains `pipeline_service.get_events()`; buffers to `_recent_events`; broadcasts to all connected WS clients
+- `ws_endpoint()` — sends `init` message on connect, then replays `_recent_events` to catch up, then waits for messages
+
+**Settings endpoints:**
+- `POST /api/settings/api` — Ollama URL + model; switches provider to ollama
+- `POST /api/settings/gemini` — Gemini key (keeps existing if blank) + model; switches to gemini
+- `POST /api/settings/test` — tests connectivity; strips path from Ollama URL to avoid double-path
+- `POST /api/settings/audio` — silence threshold; validates [0.001, 0.5]
+- `POST /api/settings/memory` — memory limit, history window, auto-summarize
+- `POST /api/settings/streaming_tts`
+
+**NPC CRUD:**
+- `POST /api/npcs` — creates NPC; writes JSON file
+- `PUT /api/npcs/{slug}` — updates existing NPC file
+- `DELETE /api/npcs/{slug}` — DB commit (messages + summaries) first, then file unlink
+- `POST /api/npcs/{slug}/copy` — copies JSON to another campaign dir
+
+**Voice API:**
+- `GET /api/voices/{stem}/info` — reads `.onnx.json`; returns `{num_speakers, speakers: [{id, name}]}`; used by NPC form to auto-detect multi-speaker voices
+- `POST /api/npc/preview` — runs Piper on the greeting text; returns WAV bytes
+
+**Export / Import:**
+- Export: JSON with version=2, settings (no API key), all campaigns + NPCs + world entries
+- Import: validates structure before touching DB; restores all settings; applies to in-memory service
+
+**Lifespan:**
+- Runs `ensure_tables` + `_migrate`
+- Loads all settings from DB into `pipeline_service`
+- Starts `_broadcast_events` async task
+- Starts `preload_whisper` in thread pool
 
 ---
 
@@ -107,181 +229,102 @@ dnd-npc-ai/
   "name": "Gareth",
   "voice": "voices/en_US-ryan-high.onnx",
   "greeting": "Aye, what do ye want? I'm a busy dwarf.",
-  "system_prompt": "You are Gareth, a grumpy dwarf innkeeper at the Rusty Flagon tavern in the town of Millhaven. You are suspicious of strangers, obsessive about keeping your tavern orderly, and secretly very lonely. You have a soft spot for anyone who compliments your ale. You know local town gossip and rumours but don't give information up easily. Keep all responses to 1-2 short sentences. Speak in a gruff, colorful manner."
+  "system_prompt": "You are Gareth, a grumpy dwarf innkeeper...",
+  "speaker": 0
 }
 ```
 
-New NPCs are added by creating a new JSON file in `npc_profiles/` and running `python3 pipeline.py npcname`.
+`speaker` is optional — only for multi-speaker voice models. The UI auto-detects and shows a dropdown.
 
 ---
 
-## Pipeline Logic (pipeline.py)
+## SQLite Schema
 
-### Key Configuration Constants
-```python
-OLLAMA_URL        = "http://192.168.68.71:11434"  # Windows machine IP
-MODEL             = "gemma2:2b"
-WHISPER_MODEL     = "base"
-SAMPLE_RATE       = 16000
-SILENCE_THRESHOLD = 0.02    # RMS threshold — raise if background noise triggers it
-SILENCE_DURATION  = 1.5     # Seconds of silence before stopping recording
-MAX_RECORDING_SECONDS = 30
+```sql
+messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    npc_name TEXT,        -- NPC file slug (not display name)
+    role TEXT,            -- 'user' | 'assistant'
+    content TEXT,
+    timestamp TEXT,       -- ISO8601 UTC
+    campaign_slug TEXT
+)
+
+npc_summaries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    npc_name TEXT,
+    campaign_slug TEXT,
+    summary TEXT,
+    covers_through_id INTEGER,   -- last messages.id included in this summary
+    created_at TEXT
+)
+
+campaigns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    slug TEXT UNIQUE NOT NULL,
+    context TEXT DEFAULT ''
+)
+
+world_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id INTEGER,
+    category TEXT, name TEXT, description TEXT
+)
+
+campaign_settings (
+    key TEXT PRIMARY KEY, value TEXT
+)
+-- keys: ollama_url, model, streaming_tts, active_campaign, provider,
+--       gemini_api_key, gemini_model, silence_threshold,
+--       memory_limit, history_window, auto_summarize
 ```
 
-### How Recording Works
-- Streams audio in 100ms chunks via `sounddevice`
-- Calculates RMS of each chunk
-- Waits for speech to start (RMS > threshold)
-- Stops recording after 1.5 seconds of silence
-- Caps at 30 seconds maximum
-
-### Memory System
-- SQLite table: `messages (id, npc_name, role, content, timestamp)`
-- Loads last 10 messages per NPC and injects into every Ollama request
-- Persists across sessions — NPCs remember past conversations
-
-### Audio Playback
-- macOS: `afplay` (auto-detected via `platform.system()`)
-- Linux/Pi: `aplay`
-- Piper called via subprocess with text piped to stdin
-
-### Running the Pipeline
-```bash
-source venv/bin/activate
-python3 pipeline.py gareth      # loads npc_profiles/gareth.json
-python3 pipeline.py             # defaults to gareth if no argument given
-```
+Index: `idx_messages_npc ON messages(npc_name, campaign_slug, id)`
 
 ---
 
-## Platform Differences: MacBook vs Raspberry Pi
+## Configuration Constants
 
-| Item | MacBook M1 | Raspberry Pi 5 |
+| Constant | Default | Notes |
 |---|---|---|
-| Audio playback | `afplay` | `aplay` |
-| Python path | `/usr/local/bin/python3` | `/usr/bin/python3` |
-| PortAudio | built in | `sudo apt install portaudio19-dev` |
-| Mic device index | may differ | may differ |
-| Ollama URL | same (`192.168.68.71:11434`) | same |
-
-The `platform.system()` check in `speak()` handles `afplay` vs `aplay` automatically.
-
----
-
-## Ollama API Reference
-
-### Chat endpoint (what the pipeline uses)
-```
-POST http://192.168.68.71:11434/api/chat
-{
-  "model": "gemma2:2b",
-  "stream": false,
-  "messages": [
-    {"role": "system", "content": "..."},
-    {"role": "user", "content": "..."},
-    {"role": "assistant", "content": "..."},
-    {"role": "user", "content": "...current message..."}
-  ]
-}
-```
-
-### Useful Ollama commands
-```bash
-ollama list                          # list pulled models
-ollama ps                            # show loaded models (100% GPU = fully in VRAM)
-ollama pull gemma2:2b                # pull a model
-ollama rm modelname                  # remove a model
-
-# Unload a model cleanly without stopping Ollama
-curl http://localhost:11434/api/generate -d '{"model":"gemma2:2b","keep_alive":0,"prompt":""}'
-
-# Pre-warm a model into VRAM
-curl http://localhost:11434/api/generate -d '{"model":"gemma2:2b","keep_alive":-1,"prompt":""}'
-```
-
-### Windows Ollama service management
-```powershell
-Stop-Service ollama                  # stop the service
-Get-Service ollama                   # check status
-Get-Process | Where-Object {$_.Name -like "*ollama*"} | Stop-Process -Force
-$env:OLLAMA_HOST = "0.0.0.0:11434"  # set in current session
-ollama serve                         # start manually
-netstat -ano | findstr 11434         # verify what address it's listening on
-```
+| `OLLAMA_URL` | `http://192.168.68.71:11434` | env: `OLLAMA_URL` |
+| `MODEL` | `gemma2:2b` | env: `OLLAMA_MODEL` |
+| `WHISPER_MODEL` | `base` | env: `WHISPER_MODEL` |
+| `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` | env: `GEMINI_BASE_URL` |
+| `SILENCE_THRESHOLD` | `0.02` | configurable in Settings → Audio |
+| `SILENCE_DURATION` | `1.5s` | hardcoded |
+| `MAX_RECORDING_SECONDS` | `30` | hardcoded |
+| `PLAYBACK_LEAD_SILENCE_MS` | `150` | prevents audio device wake clipping |
 
 ---
 
-## Piper Voice Models
+## Gemini Integration
 
-Downloaded to `voices/`. Each voice requires two files: `.onnx` and `.onnx.json`.
+Gemini uses its OpenAI-compatible endpoint at `{GEMINI_BASE_URL}/chat/completions`. The payload format is identical to OpenAI — `{"model": ..., "stream": false, "messages": [...]}`. Authorization is `Bearer {api_key}`.
 
-### Downloaded voices
-| File | Description |
-|---|---|
-| `en_US-lessac-medium` | Neutral, slightly androgynous |
-| `en_US-ryan-high` | Clearer male voice — current default for Gareth |
-| `en_GB-alan-medium` | British accent — good for fantasy NPCs |
+`set_provider("ollama")` does not wipe stored Gemini credentials — `api_key=None` and `model=None` are sentinel values meaning "keep existing".
 
-### Downloading additional voices
-```bash
-curl -L -o voices/VOICENAME.onnx \
-  https://huggingface.co/rhasspy/piper-voices/resolve/main/PATH/VOICENAME.onnx
-curl -L -o voices/VOICENAME.onnx.json \
-  https://huggingface.co/rhasspy/piper-voices/resolve/main/PATH/VOICENAME.onnx.json
-```
-
-Full voice list: https://huggingface.co/rhasspy/piper-voices
-
-### Testing a voice
-```bash
-echo "Some text here." | python3 -m piper \
-  --model voices/en_US-ryan-high.onnx \
-  --output_file test.wav && afplay test.wav   # use aplay on Pi
-```
+The API key is stored in the `campaign_settings` DB table but never exported in backups and never rendered in HTML (the settings page only shows a `gemini_key_set` boolean).
 
 ---
 
-## Known Issues / Tuning Notes
+## Multi-Speaker Voice Support
 
-- **SILENCE_THRESHOLD** may need raising (0.03–0.05) in noisy table environments
-- **Whisper** prints a float16→float32 warning on CPU — harmless, expected behaviour
-- **HF_TOKEN** warning from Hugging Face on first Whisper model download — harmless
-- **Ollama on Windows** requires full process kill (not just taskkill) if running as a service — use `Stop-Service ollama` or kill via system tray
-- **gemma2:2b** preferred over phi3:mini on the 1650 Ti — fits entirely in 4GB VRAM
+When an NPC form loads (or voice changes), JS fetches `GET /api/voices/{stem}/info`. The endpoint reads the `.onnx.json` file:
+- If `speaker_id_map` is present → returns named speakers
+- If `num_speakers > 1` but no map → returns `Speaker 0`, `Speaker 1`, ...
+- If single speaker → returns `{num_speakers: 1, speakers: []}`
 
----
-
-## Future Plans
-
-### Short term
-- Add more NPC profiles
-- Add a DM control interface (switch NPCs, inject context, override responses)
-- Add long-term memory summarisation (compress old conversations into a summary injected into the system prompt)
-
-### Raspberry Pi AI HAT+ Upgrade (Plan B)
-- Hailo-8L NPU (13 TOPS) connects via Pi 5's PCIe FFC connector
-- Offloads Whisper STT to NPU — reduces STT latency from 4–8s to 1–2s
-- Frees CPU cores for pipeline logic
-- No software rewrite needed — just reroute STT call to Hailo-accelerated Whisper
-- Install: HailoRT runtime + recompile Whisper for Hailo Model Zoo
-
-### Wake word detection
-- OpenWakeWord — passive listening, near-zero CPU
-- Alternatively: GPIO push-to-talk button (more reliable at noisy tables)
-
-### Streaming TTS
-- Stream tokens from Ollama as they generate
-- Detect sentence boundaries
-- Feed completed sentences to Piper immediately
-- Reduces time-to-first-word significantly
+The form replaces the speaker number input with a `<select>` (multi-speaker) or hidden input (single). The saved `speaker` value on the NPC JSON is an integer index.
 
 ---
 
-## Latency Reference
+## Known Tuning Notes
 
-| Setup | Time to first spoken word |
-|---|---|
-| Pi CPU only, Gemma 2 2B | ~6–10s |
-| Windows 1650 Ti + Pi audio, Gemma 2 2B (warm) | ~5–8s |
-| With streaming TTS pipeline | ~3–5s |
-| With AI HAT+ (Plan B) | ~3–4s |
+- **Silence threshold** — configurable in Settings → Audio (default 0.02). Raise to 0.03–0.05 in noisy rooms.
+- **Ollama context size** — defaults to 2048 tokens; must be set in a Modelfile (`PARAMETER num_ctx 8192`). Not controlled by this app.
+- **Whisper** — prints a float16→float32 warning on CPU; harmless
+- **HF_TOKEN** warning on first Whisper download — harmless
+- **WebSocket 400 errors** — always use `run.sh` (not `uvicorn --reload`) in production
+- **piper-tts ARM64** — first `pip install` builds from source; takes 5–10 min on Pi
