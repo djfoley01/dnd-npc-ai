@@ -1,5 +1,11 @@
 {% set slug = npc._slug if npc._slug is defined else npc.name | lower | replace(' ', '_') %}
+{% set _hp = has_portrait if has_portrait is defined else npc._has_portrait is defined and npc._has_portrait %}
 <div class="npc-card" id="npc-{{ slug }}">
+  {% if _hp %}
+  <div class="npc-card-portrait">
+    <img src="/api/npcs/{{ slug }}/portrait" alt="{{ npc.name }} portrait" class="npc-portrait-thumb">
+  </div>
+  {% endif %}
   <div class="npc-card-header">
     <h3>{{ npc.name }}</h3>
     <span class="voice-badge">{{ npc.voice | replace('voices/', '') | replace('.onnx', '') }}{% if npc.speaker is defined %} #{{ npc.speaker }}{% endif %}</span>
@@ -10,13 +16,27 @@
     <button hx-get="/npcs/{{ slug }}/edit"
             hx-target="#npc-{{ slug }}"
             hx-swap="outerHTML">Edit</button>
+    <button hx-get="/npcs/{{ slug }}/duplicate"
+            hx-target="#new-npc-slot"
+            hx-swap="innerHTML">Duplicate</button>
     <a class="btn-link" href="/npcs/{{ slug }}/history">History</a>
     <button class="btn-danger"
             hx-delete="/api/npcs/{{ slug }}"
             hx-target="#npc-{{ slug }}"
             hx-swap="outerHTML"
             hx-confirm="Delete {{ npc.name }}? All conversation history and memory summaries will also be permanently deleted.">Delete</button>
+    <button class="btn-sm" title="Move up"
+            hx-post="/api/npcs/{{ slug }}/move"
+            hx-vals='{"direction":"up"}'
+            hx-target="#npc-grid"
+            hx-swap="innerHTML">↑</button>
+    <button class="btn-sm" title="Move down"
+            hx-post="/api/npcs/{{ slug }}/move"
+            hx-vals='{"direction":"down"}'
+            hx-target="#npc-grid"
+            hx-swap="innerHTML">↓</button>
   </div>
+
   {% if other_campaigns %}
   <div class="copy-npc-row">
     <form hx-post="/api/npcs/{{ slug }}/copy"

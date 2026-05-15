@@ -91,6 +91,37 @@
   </section>
 
   <section class="card">
+    <h3>NPC Portraits</h3>
+
+    <div class="faq-item">
+      <h4>What image size should I use?</h4>
+      <p>Portraits are displayed at several sizes across the app — 72px thumbnails on NPC cards, 140px in the session sidebar, and 40px circular chips in scene mode. The ideal source image is <strong>400×400px square</strong> — sharp at all sizes without wasting storage. Portrait-oriented images (e.g. 400×600) also work; the app crops to center, so a face centered in the image will look right everywhere.</p>
+      <p>Accepted formats: JPG, PNG, WebP, GIF — up to 10 MB.</p>
+    </div>
+
+    <div class="faq-item">
+      <h4>How do I generate NPC portraits with Gemini?</h4>
+      <p>Gemini's image generation (via <a href="https://gemini.google.com" target="_blank" rel="noopener">gemini.google.com</a>) is a fast way to produce consistent fantasy portraits. Use a prompt like:</p>
+      <blockquote style="border-left:3px solid var(--accent);margin:10px 0;padding:8px 14px;background:var(--surface2);border-radius:0 6px 6px 0;font-style:italic;font-size:.875rem">
+        Portrait of [character description], fantasy RPG character art, detailed face, painterly style, neutral background, square composition, head and shoulders, no text, exactly 400x400 pixels
+      </blockquote>
+      <p>Fill in the character description from the NPC's persona. For example:</p>
+      <blockquote style="border-left:3px solid var(--accent);margin:10px 0;padding:8px 14px;background:var(--surface2);border-radius:0 6px 6px 0;font-style:italic;font-size:.875rem">
+        Portrait of a stout gnomish male tinkerer, wild grey hair, goggles pushed up on forehead, warm smile, grease-stained leather apron, fantasy RPG character art, detailed face, painterly style, neutral dark background, square composition, head and shoulders, no text, exactly 400x400 pixels
+      </blockquote>
+      <p>Tips for better results:</p>
+      <ul>
+        <li>Include <strong>race, age, gender, build</strong> — Gemini needs explicit detail to stay consistent</li>
+        <li><strong>"Square composition, head and shoulders"</strong> keeps the face centered for the app's crop</li>
+        <li><strong>"Neutral background"</strong> or <strong>"dark background"</strong> fits the app's dark theme</li>
+        <li><strong>"No text"</strong> prevents name labels appearing in the image</li>
+        <li>If the first result isn't right, try adding <em>"highly detailed, cinematic lighting"</em> or swapping <em>"painterly"</em> for <em>"digital art"</em> or <em>"realistic"</em></li>
+      </ul>
+      <p>Once generated, save the image and upload it via the NPC's <strong>Edit</strong> form.</p>
+    </div>
+  </section>
+
+  <section class="card">
     <h3>NPC Design</h3>
 
     <div class="faq-item">

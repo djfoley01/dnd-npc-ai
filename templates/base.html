@@ -4,12 +4,18 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>DM Console — D&amp;D NPC AI</title>
+  <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
+  <link rel="icon" type="image/png" sizes="128x128" href="/static/favicon-128.png">
+  <link rel="apple-touch-icon" sizes="128x128" href="/static/favicon-128.png">
   <link rel="stylesheet" href="/static/style.css">
   <script src="https://unpkg.com/htmx.org@1.9.10"></script>
 </head>
 <body>
   <nav>
-    <span class="nav-brand">⚔ DM Console</span>
+    <a href="/" class="nav-brand">
+      <img src="/static/logo.png" alt="DM Console" class="nav-logo">
+      DM Console
+    </a>
     <div class="nav-links">
       <a href="/" class="{{ 'active' if request.url.path == '/' else '' }}">Session</a>
       <a href="/npcs" class="{{ 'active' if request.url.path == '/npcs' else '' }}">NPCs</a>

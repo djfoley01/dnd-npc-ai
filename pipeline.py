@@ -62,7 +62,7 @@ def check_microphone() -> str | None:
         return f"Microphone check failed: {msg}"
 
 
-def record_ptt(ptt_stop, stop_event=None):
+def record_ptt(ptt_stop, stop_event=None, on_chunk=None):
     """Record until ptt_stop event is set (push-to-talk mode)."""
     chunks = []
     chunk_size = int(SAMPLE_RATE * 0.1)
@@ -74,13 +74,15 @@ def record_ptt(ptt_stop, stop_event=None):
                 break
             chunk, _ = stream.read(chunk_size)
             chunks.append(chunk)
+            if on_chunk:
+                on_chunk(float(np.sqrt(np.mean(chunk ** 2))))
 
     if not chunks:
         return None
     return np.concatenate(chunks).flatten()
 
 
-def record_until_silence(stop_event=None, silence_threshold=None):
+def record_until_silence(stop_event=None, silence_threshold=None, on_chunk=None, text_input_wake=None):
     """Record from mic until the speaker stops talking."""
     threshold         = silence_threshold if silence_threshold is not None else SILENCE_THRESHOLD
     chunks            = []
@@ -94,8 +96,12 @@ def record_until_silence(stop_event=None, silence_threshold=None):
         for _ in range(max_chunks):
             if stop_event and stop_event.is_set():
                 return None
+            if text_input_wake and text_input_wake.is_set():
+                return None
             chunk, _ = stream.read(chunk_size)
-            rms = np.sqrt(np.mean(chunk ** 2))
+            rms = float(np.sqrt(np.mean(chunk ** 2)))
+            if on_chunk:
+                on_chunk(rms)
 
             if rms > threshold:
                 speaking_started = True
@@ -132,30 +138,13 @@ def _prepend_silence(wav_path, ms):
         w.writeframes(silence + frames)
 
 
-def speak(text, voice_model, speaker=None, lead_silence_ms=None):
-    """Convert text to speech using Piper and play it."""
+def speak(text, voice_model, speaker=None, lead_silence_ms=None, volume: float = 1.0) -> bytes | None:
+    """Convert text to speech using Piper, play it, and return the WAV bytes."""
     silence_ms = lead_silence_ms if lead_silence_ms is not None else PLAYBACK_LEAD_SILENCE_MS
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-        tmp_path = f.name
-
-    try:
-        cmd = [sys.executable, "-m", "piper", "--model", voice_model, "--output_file", tmp_path]
-        if speaker is not None:
-            cmd += ["--speaker", str(speaker)]
-        try:
-            result = subprocess.run(cmd, input=text.encode(), capture_output=True, timeout=30)
-        except subprocess.TimeoutExpired:
-            return
-        if result.returncode != 0:
-            return  # Piper failed; skip playback silently
-
-        _prepend_silence(tmp_path, silence_ms)
-
-        player = "afplay" if platform.system() == "Darwin" else "aplay"
-        subprocess.run([player, tmp_path], capture_output=True, timeout=60)
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+    wav = _generate_wav_bytes(text, voice_model, speaker, silence_ms)
+    if wav:
+        _play_wav_bytes(wav, volume)
+    return wav
 
 
 # ─── Streaming TTS ────────────────────────────────────────────────────────────
@@ -194,16 +183,40 @@ def _generate_wav_bytes(text: str, voice_model: str, speaker=None, silence_ms: i
             os.unlink(tmp)
 
 
-def _play_wav_bytes(wav_bytes: bytes):
+def _play_wav_bytes(wav_bytes: bytes, volume: float = 1.0):
     """Play WAV bytes directly via sounddevice (no subprocess, cross-platform)."""
     with wave.open(io.BytesIO(wav_bytes), "rb") as w:
         rate = w.getframerate()
         n_ch = w.getnchannels()
         raw = w.readframes(w.getnframes())
     samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if volume != 1.0:
+        samples = np.clip(samples * volume, -1.0, 1.0)
     if n_ch > 1:
         samples = samples.reshape(-1, n_ch)
     sd.play(samples, samplerate=rate, blocking=True)
+
+
+def _concat_wav(chunks: list[bytes]) -> bytes | None:
+    """Concatenate multiple WAV byte buffers into one."""
+    if not chunks:
+        return None
+    if len(chunks) == 1:
+        return chunks[0]
+    all_frames: list[bytes] = []
+    rate = n_ch = sampwidth = None
+    for chunk in chunks:
+        with wave.open(io.BytesIO(chunk), "rb") as w:
+            if rate is None:
+                rate, n_ch, sampwidth = w.getframerate(), w.getnchannels(), w.getsampwidth()
+            all_frames.append(w.readframes(w.getnframes()))
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(n_ch)
+        w.setsampwidth(sampwidth)
+        w.setframerate(rate)
+        w.writeframes(b"".join(all_frames))
+    return out.getvalue()
 
 
 def ask_npc_streaming(system_prompt: str, history: list, user_message: str,
@@ -234,7 +247,7 @@ def ask_npc_streaming(system_prompt: str, history: list, user_message: str,
 
 
 def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None, stop_event=None,
-                    lead_silence_ms=None) -> str:
+                    lead_silence_ms=None, volume: float = 1.0, on_audio=None) -> str:
     """Play TTS sentence-by-sentence while tokens stream in.
 
     Producer thread accumulates tokens → sentences → WAV bytes and puts them in a
@@ -283,6 +296,7 @@ def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None, stop_
     prod.start()
 
     cancelled = False
+    audio_chunks: list[bytes] = [] if on_audio is not None else None
     while True:
         item = play_q.get()
         if item is None:
@@ -293,7 +307,12 @@ def speak_streaming(token_gen, voice: str, speaker=None, on_sentence=None, stop_
         wav, sentence = item
         if on_sentence:
             on_sentence(sentence)
-        _play_wav_bytes(wav)
+        if audio_chunks is not None:
+            audio_chunks.append(wav)
+        _play_wav_bytes(wav, volume)
+
+    if on_audio is not None and audio_chunks:
+        on_audio(_concat_wav(audio_chunks))
 
     if cancelled:
         # Drain remaining items so producer can unblock from play_q.put()
@@ -346,17 +365,21 @@ def init_db():
     return conn
 
 
-def load_history(conn, npc_name, limit=10, campaign_slug=None, after_id=0):
-    """Load the most recent conversation turns for an NPC, skipping summarized messages."""
+def load_history(conn, npc_name, limit=10, campaign_slug=None, after_id=0, before_id=None):
+    """Load the most recent conversation turns for an NPC, skipping summarized messages.
+
+    before_id: if set, excludes the message with this id and any messages after it.
+    """
+    before_clause = f" AND id < {int(before_id)}" if before_id is not None else ""
     if campaign_slug:
         rows = conn.execute(
-            "SELECT role, content FROM messages"
-            " WHERE npc_name=? AND campaign_slug=? AND id > ? ORDER BY id DESC LIMIT ?",
+            f"SELECT role, content FROM messages"
+            f" WHERE npc_name=? AND campaign_slug=? AND id > ?{before_clause} ORDER BY id DESC LIMIT ?",
             (npc_name, campaign_slug, after_id, limit),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT role, content FROM messages WHERE npc_name=? AND id > ? ORDER BY id DESC LIMIT ?",
+            f"SELECT role, content FROM messages WHERE npc_name=? AND id > ?{before_clause} ORDER BY id DESC LIMIT ?",
             (npc_name, after_id, limit),
         ).fetchall()
     return [{"role": row[0], "content": row[1]} for row in reversed(rows)]

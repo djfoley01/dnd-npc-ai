@@ -37,7 +37,8 @@ nav {
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
-.nav-brand { font-weight: 700; font-size: 1rem; color: var(--accent); letter-spacing: .04em; }
+.nav-brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 1rem; color: var(--accent); letter-spacing: .04em; text-decoration: none; }
+.nav-logo { width: 42px; height: 42px; border-radius: 6px; object-fit: cover; }
 .nav-links { display: flex; gap: 4px; }
 .nav-links a {
   padding: 6px 14px;
@@ -101,6 +102,7 @@ nav {
 
 /* ─── Main ─────────────────────────────────────────────────────────────────── */
 main { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
+.page-scroll { overflow-y: auto; flex: 1; }
 
 /* ─── Page header ──────────────────────────────────────────────────────────── */
 .page-header {
@@ -126,7 +128,6 @@ button {
 button:hover { opacity: .85; }
 button:disabled { opacity: .4; cursor: default; }
 .btn-danger { background: var(--red); color: #fff; }
-.btn-sm { padding: 4px 10px; font-size: .8rem; }
 
 /* ─── Inputs & textareas ───────────────────────────────────────────────────── */
 input[type=text], input[type=email], select, textarea {
@@ -192,9 +193,32 @@ label { font-size: .8rem; color: var(--muted); margin-bottom: 4px; display: bloc
   border-radius: 6px;
 }
 
-/* DM inject */
+/* DM inject / NPC State panels */
 .inject-panel h3 { font-size: .9rem; font-weight: 600; margin-bottom: 6px; }
 .inject-panel textarea { margin-bottom: 8px; }
+.flag-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--surface2);
+  margin-bottom: 4px;
+  font-size: .82rem;
+}
+.flag-key { font-weight: 600; flex-shrink: 0; }
+.flag-val { color: var(--muted); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flag-del {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: .75rem;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.flag-del:hover { color: #c0392b; }
 .hint { font-size: .8rem; color: var(--muted); margin-bottom: 10px; }
 
 /* Transcript */
@@ -229,6 +253,18 @@ label { font-size: .8rem; color: var(--muted); margin-bottom: 4px; display: bloc
   gap: 10px;
 }
 
+.text-input-row {
+  display: flex;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.text-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
 .message {
   display: flex;
   gap: 10px;
@@ -255,6 +291,24 @@ label { font-size: .8rem; color: var(--muted); margin-bottom: 4px; display: bloc
 .message.player .msg-label { color: var(--accent); }
 .message.npc    .msg-label { color: var(--green); }
 .message.dm     .msg-label { color: var(--green); }
+
+.msg-portrait {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+}
+
+#transcript-actions {
+  display: none;
+  padding: 6px 16px;
+  gap: 8px;
+  align-items: center;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
 
 /* ─── NPCs page ────────────────────────────────────────────────────────────── */
 #npc-grid {
@@ -298,7 +352,75 @@ label { font-size: .8rem; color: var(--muted); margin-bottom: 4px; display: bloc
   margin-bottom: 14px;
   line-height: 1.4;
 }
-.card-actions { display: flex; gap: 8px; }
+.card-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* NPC card portrait */
+.npc-card-portrait {
+  float: right;
+  margin: 0 0 10px 14px;
+}
+.npc-portrait-thumb {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  display: block;
+}
+.portrait-mgmt {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+.btn-sm {
+  font-size: .78rem;
+  padding: 3px 9px;
+  border-radius: 5px;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  cursor: pointer;
+}
+.btn-sm:hover { border-color: var(--accent); }
+.btn-danger-sm {
+  background: transparent;
+  border: 1px solid rgba(192,57,43,.5);
+  color: #c0392b;
+  font-size: .78rem;
+  padding: 3px 9px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.btn-danger-sm:hover { background: rgba(192,57,43,.08); }
+
+/* Session portrait */
+.session-portrait-wrap {
+  text-align: center;
+  margin-bottom: 12px;
+  min-height: 80px;
+}
+.session-portrait-img {
+  width: 140px;
+  height: 140px;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  display: block;
+  margin: 0 auto;
+}
+
+/* Scene mode portrait chips */
+.npc-portrait-chip {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+  margin: 0 auto 4px;
+  border: 1px solid var(--border);
+}
 
 /* NPC form */
 .npc-form-card {
@@ -419,6 +541,8 @@ kbd {
 
 /* ─── NPC Switcher ──────────────────────────────────────────────────────────── */
 .npc-switcher { display: flex; flex-direction: column; gap: 5px; }
+.npc-switcher.npc-scene { flex-direction: row; flex-wrap: wrap; gap: 6px; }
+.npc-scene .npc-switch-btn { width: auto; flex: 1; flex-direction: column; align-items: center; justify-content: center; padding: 10px 8px; font-size: .85rem; }
 
 .npc-switch-btn {
   display: flex;

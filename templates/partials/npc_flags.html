@@ -1,0 +1,17 @@
+<div id="npc-flags-list">
+  {% if flags %}
+    {% for key, value in flags.items() %}
+    <div class="flag-row">
+      <span class="flag-key">{{ key }}</span>
+      {% if value %}<span class="flag-val">{{ value }}</span>{% endif %}
+      <button class="flag-del"
+              hx-delete="/api/session/flags/{{ key | urlencode }}"
+              hx-target="#npc-flags-list"
+              hx-swap="outerHTML"
+              title="Remove flag">✕</button>
+    </div>
+    {% endfor %}
+  {% else %}
+    <p class="hint" style="margin:0" id="flags-empty-hint">No state flags set.</p>
+  {% endif %}
+</div>

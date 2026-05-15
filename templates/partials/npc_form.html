@@ -69,6 +69,45 @@
       {% endif %}
     </div>
   </form>
+
+  {% if slug %}
+  <div class="form-row" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border)">
+    <label>Portrait</label>
+    {% set _fhp = npc._has_portrait if npc and npc._has_portrait is defined else false %}
+    {% if _fhp %}
+    <div style="margin-bottom:8px">
+      <img src="/api/npcs/{{ slug }}/portrait" alt="portrait"
+           class="npc-portrait-thumb" style="width:80px;height:80px">
+    </div>
+    {% endif %}
+    <form hx-post="/api/npcs/{{ slug }}/portrait"
+          hx-encoding="multipart/form-data"
+          hx-target="#portrait-err-{{ slug }}"
+          hx-swap="innerHTML"
+          id="portrait-form-{{ slug }}"
+          style="display:contents">
+      <input type="file" name="file" accept="image/*"
+             id="portrait-input-{{ slug }}"
+             style="display:none"
+             onchange="this.form.requestSubmit()">
+    </form>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+      <button type="button" class="btn-sm"
+              onclick="document.getElementById('portrait-input-{{ slug }}').click()">
+        {{ 'Change Portrait' if _fhp else 'Upload Portrait' }}
+      </button>
+      {% if _fhp %}
+      <button type="button" class="btn-sm btn-danger-sm"
+              hx-delete="/api/npcs/{{ slug }}/portrait"
+              hx-target="#{{ outer_id }}"
+              hx-swap="outerHTML"
+              hx-confirm="Remove portrait for {{ npc.name }}?">Remove</button>
+      {% endif %}
+    </div>
+    <p class="hint" style="margin-top:4px">JPG, PNG, WebP, or GIF — max 10 MB</p>
+    <span id="portrait-err-{{ slug }}" style="font-size:.8rem;color:var(--red);display:block;margin-top:4px"></span>
+  </div>
+  {% endif %}
 </div>
 <script>
 (function() {

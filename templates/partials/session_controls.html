@@ -1,5 +1,13 @@
 {% if is_running %}
 <div id="session-controls" class="controls-running">
+  {% if active_npc_slug %}
+  <div class="session-portrait-wrap">
+    <img src="/api/npcs/{{ active_npc_slug }}/portrait"
+         class="session-portrait-img"
+         onerror="this.parentElement.style.display='none'"
+         alt="{{ active_npc }} portrait">
+  </div>
+  {% endif %}
   <div class="running-badge">● {{ active_npc }} is active</div>
   {% if active_campaign_name %}
     <div class="campaign-context-badge" style="margin-bottom:8px">{{ active_campaign_name }}</div>
@@ -48,11 +56,44 @@
     </select>
   </div>
 
+  <!-- Verbosity -->
+  <div class="control-group">
+    <label>Response Length</label>
+    <div class="toggle-pills">
+      {% for level in ['brief', 'normal', 'detailed'] %}
+      <button class="{{ 'pill-active' if verbosity == level else '' }}"
+              hx-post="/api/session/verbosity"
+              hx-vals='{"verbosity": "{{ level }}"}'
+              hx-target="#session-controls"
+              hx-swap="outerHTML">{{ level | capitalize }}</button>
+      {% endfor %}
+    </div>
+  </div>
+
+  <!-- Scene Mode toggle (only when multiple NPCs exist) -->
+  {% if npcs | length > 1 %}
+  <div class="control-group">
+    <label>Scene Mode</label>
+    <div class="toggle-pills">
+      <button class="{{ 'pill-active' if not scene_mode else '' }}"
+              hx-post="/api/session/scene"
+              hx-vals='{"enabled": "0"}'
+              hx-target="#session-controls"
+              hx-swap="outerHTML">Off</button>
+      <button class="{{ 'pill-active' if scene_mode else '' }}"
+              hx-post="/api/session/scene"
+              hx-vals='{"enabled": "1"}'
+              hx-target="#session-controls"
+              hx-swap="outerHTML">On</button>
+    </div>
+  </div>
+  {% endif %}
+
   <!-- NPC Switcher -->
   {% if npcs | length > 1 %}
   <div class="control-group">
-    <label>Switch NPC</label>
-    <div class="npc-switcher">
+    <label>{% if scene_mode %}Speaking as{% else %}Switch NPC{% endif %}</label>
+    <div class="npc-switcher{% if scene_mode %} npc-scene{% endif %}">
       {% for npc in npcs %}
       <button class="npc-switch-btn{% if npc.slug == active_npc_slug %} npc-switch-active{% endif %}"
               hx-post="/api/session/start"
@@ -60,7 +101,12 @@
               hx-target="#session-controls"
               hx-swap="outerHTML"
               {{ 'disabled' if npc.slug == active_npc_slug else '' }}>
-        {% if loop.index <= 9 %}<span class="npc-switch-num">{{ loop.index }}</span>{% endif %}
+        {% if scene_mode %}
+        <img src="/api/npcs/{{ npc.slug }}/portrait"
+             class="npc-portrait-chip"
+             onerror="this.style.display='none'"
+             alt="">
+        {% elif loop.index <= 9 %}<span class="npc-switch-num">{{ loop.index }}</span>{% endif %}
         {{ npc.name }}
       </button>
       {% endfor %}

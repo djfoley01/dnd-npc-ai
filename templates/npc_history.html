@@ -5,13 +5,16 @@
     <a href="/npcs" class="back-link">← NPCs</a>
     <h2>{{ npc.name }} — Memory</h2>
   </div>
-  {% if messages %}
-  <button class="btn-danger"
-          hx-delete="/api/npcs/{{ slug }}/history"
-          hx-confirm="Clear all of {{ npc.name }}'s memories? This cannot be undone.">
-    Clear All Memory
-  </button>
-  {% endif %}
+  <div style="display:flex;gap:8px;align-items:center">
+    {% if messages %}
+    <a class="btn" href="/api/npcs/{{ slug }}/history/export" download>Export</a>
+    <button class="btn-danger"
+            hx-delete="/api/npcs/{{ slug }}/history"
+            hx-confirm="Clear all of {{ npc.name }}'s memories? This cannot be undone.">
+      Clear All Memory
+    </button>
+    {% endif %}
+  </div>
 </div>
 
 {% if summary %}

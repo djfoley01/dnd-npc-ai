@@ -28,6 +28,7 @@ from pipeline import (
     save_summary,
     speak,
     speak_streaming,
+    _concat_wav,
 )
 
 
@@ -42,12 +43,22 @@ def _audio_device_error(exc: Exception) -> str:
     return f"Recording error: {msg}"
 
 
+def _drain(q: queue.Queue):
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            break
+
+
 class PipelineService:
     def __init__(self):
         self._thread = None
         self._stop = threading.Event()
         self._events: queue.Queue = queue.Queue()
         self._inject: queue.Queue = queue.Queue(maxsize=20)
+        self._text_input: queue.Queue = queue.Queue(maxsize=20)
+        self._text_input_wake = threading.Event()
         self._ptt_start = threading.Event()
         self._ptt_stop = threading.Event()
         self._whisper = None
@@ -70,6 +81,14 @@ class PipelineService:
         self.gemini_model = "gemini-2.0-flash"
         self.silence_threshold = SILENCE_THRESHOLD
         self.lead_silence_ms = PLAYBACK_LEAD_SILENCE_MS
+        self._npc_state_flags: dict = {}
+        self._flags_dirty = False
+        self._regen: queue.Queue = queue.Queue(maxsize=1)
+        self._last_audio: bytes | None = None
+        # User preferences — persist across sessions, not reset on stop
+        self.verbosity = "normal"
+        self.scene_mode = False
+        self.volume: float = 1.0
 
     def preload_whisper(self):
         """Load the Whisper model in the background so the first session starts instantly."""
@@ -84,6 +103,12 @@ class PipelineService:
         if self._thread and self._thread.is_alive():
             self.stop()
             self._thread.join(timeout=5)
+        # Drain stale queued messages from previous session before starting
+        _drain(self._inject)
+        _drain(self._text_input)
+        _drain(self._regen)
+        self._last_audio = None
+        self._text_input_wake.clear()
         self._stop.clear()
         self._ptt_start.clear()
         self._ptt_stop.clear()
@@ -102,12 +127,21 @@ class PipelineService:
         self._stop.set()
         self._ptt_start.set()
         self._ptt_stop.set()
+        self._text_input_wake.set()  # wake any blocking record_until_silence
         # is_running / active_npc are cleared by _run's finally clause once the
         # thread actually exits — do not clear them here or start() may skip the join.
 
     def inject(self, message: str) -> bool:
         try:
             self._inject.put_nowait(message)
+            return True
+        except queue.Full:
+            return False
+
+    def text_input(self, message: str) -> bool:
+        try:
+            self._text_input.put_nowait(message)
+            self._text_input_wake.set()  # interrupt any in-progress mic recording
             return True
         except queue.Full:
             return False
@@ -142,6 +176,39 @@ class PipelineService:
     def set_lead_silence(self, ms: int):
         self.lead_silence_ms = max(0, min(500, ms))
 
+    def get_npc_flags(self) -> dict:
+        return dict(self._npc_state_flags)
+
+    def get_session_identity(self) -> tuple[str | None, str | None]:
+        """Return (npc_slug, campaign_slug) as an atomic snapshot for use by external callers."""
+        return self.active_npc_slug, self.campaign_slug
+
+    def update_npc_flags(self, flags: dict):
+        self._npc_state_flags = dict(flags)
+        self._flags_dirty = True
+
+    def set_verbosity(self, level: str):
+        if level in ("brief", "normal", "detailed"):
+            self.verbosity = level
+
+    def set_scene_mode(self, enabled: bool):
+        self.scene_mode = enabled
+
+    def set_volume(self, v: float):
+        self.volume = max(0.0, min(2.0, v))
+
+    @property
+    def last_audio(self) -> bytes | None:
+        return self._last_audio
+
+    def regenerate(self):
+        """Signal the pipeline to delete the last NPC response and regenerate it."""
+        try:
+            self._regen.put_nowait(True)
+        except queue.Full:
+            pass
+        self._text_input_wake.set()
+
     def set_provider(self, provider: str, api_key: str | None = None, model: str | None = None):
         if provider not in ("ollama", "gemini"):
             raise ValueError(f"Unknown provider: {provider!r}")
@@ -165,8 +232,11 @@ class PipelineService:
                 break
         return events
 
-    def _emit(self, type_: str, data: str):
-        self._events.put({"type": type_, "data": data})
+    def _emit(self, type_: str, data: str, **extra):
+        evt = {"type": type_, "data": data}
+        if extra:
+            evt.update(extra)
+        self._events.put(evt)
 
     def _build_system_prompt(self, npc: dict, campaign_context: str,
                              world_entries: list, summary: str = "") -> str:
@@ -181,6 +251,9 @@ class PipelineService:
                 for e in world_entries
             )
             prompt += f"\n\nWORLD KNOWLEDGE (use when players ask for directions, locations, or items):\n{lines}"
+        if self._npc_state_flags:
+            lines = "\n".join(f"- {k}: {v}" for k, v in self._npc_state_flags.items())
+            prompt += f"\n\nCURRENT STATE (facts the DM has set about you right now):\n{lines}"
         return prompt
 
     def _maybe_summarize(self, conn, npc_slug: str, campaign_slug: str | None,
@@ -213,12 +286,20 @@ class PipelineService:
             self._emit("error", f"Memory summarization failed: {exc}")
             return existing_summary, after_id
 
+    _VERBOSITY_HINTS = {
+        "brief":    "Keep your responses short — one or two sentences at most.",
+        "detailed": "Feel free to give longer, more detailed responses when the situation calls for it.",
+    }
+
     def _apply_mood(self, base_prompt: str) -> str:
         if self.mood and self.mood != "neutral":
-            return base_prompt + (
+            base_prompt += (
                 f"\n\nCURRENT EMOTIONAL STATE: You are feeling {self.mood} right now. "
                 "Let this noticeably colour your tone and word choice."
             )
+        hint = self._VERBOSITY_HINTS.get(self.verbosity)
+        if hint:
+            base_prompt += f"\n\nRESPONSE LENGTH: {hint}"
         return base_prompt
 
     def _generate_response(self, system_prompt: str, history: list, user_text: str,
@@ -242,8 +323,12 @@ class PipelineService:
                     prompt, history, user_text,
                     ollama_url=self.ollama_url, model=self.model,
                 )
+            def _store_audio(wav: bytes):
+                self._last_audio = wav
+
             return speak_streaming(token_gen, voice, speaker, on_sentence=on_sentence,
-                                   stop_event=self._stop, lead_silence_ms=self.lead_silence_ms)
+                                   stop_event=self._stop, lead_silence_ms=self.lead_silence_ms,
+                                   volume=self.volume, on_audio=_store_audio)
         else:
             if self.provider == "gemini":
                 response = ask_gemini(
@@ -256,17 +341,19 @@ class PipelineService:
                     ollama_url=self.ollama_url, model=self.model,
                 )
             self._emit("npc", response)
-            speak(response, voice, speaker, lead_silence_ms=self.lead_silence_ms)
+            wav = speak(response, voice, speaker, lead_silence_ms=self.lead_silence_ms,
+                        volume=self.volume)
+            if wav:
+                self._last_audio = wav
             return response
 
     def _handle_inject(self, conn, npc: dict, npc_slug: str, system_prompt: str,
                        voice: str, speaker, campaign_slug: str | None,
-                       after_id: int = 0) -> tuple[bool, str, int]:
-        """Returns (handled, summary_text, summary_after_id) — summary values unchanged if no inject."""
+                       after_id: int = 0) -> bool:
         try:
             injected = self._inject.get_nowait()
         except queue.Empty:
-            return False, "", after_id
+            return False
         self._emit("dm", injected)
         hist_limit = self.history_window if after_id > 0 else self.memory_limit
         history = load_history(conn, npc_slug, limit=hist_limit,
@@ -276,10 +363,77 @@ class PipelineService:
             response = self._generate_response(system_prompt, history, user_text, voice, speaker)
         except Exception as exc:
             self._emit("error", str(exc))
-            return True, "", after_id
+            return True
         save_message(conn, npc_slug, "user", f"[DM: {injected}]", campaign_slug=campaign_slug)
         save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug)
-        return True, "", after_id
+        return True
+
+    def _handle_text_input(self, conn, npc: dict, npc_slug: str, system_prompt: str,
+                           voice: str, speaker, campaign_slug: str | None,
+                           after_id: int = 0) -> bool:
+        try:
+            user_text = self._text_input.get_nowait()
+        except queue.Empty:
+            return False
+        self._emit("player", user_text)
+        hist_limit = self.history_window if after_id > 0 else self.memory_limit
+        history = load_history(conn, npc_slug, limit=hist_limit,
+                               campaign_slug=campaign_slug, after_id=after_id)
+        try:
+            response = self._generate_response(system_prompt, history, user_text, voice, speaker)
+        except Exception as exc:
+            self._emit("error", str(exc))
+            return True
+        save_message(conn, npc_slug, "user", user_text, campaign_slug=campaign_slug)
+        save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug)
+        return True
+
+    def _handle_regen(self, conn, npc: dict, npc_slug: str, system_prompt: str,
+                      voice: str, speaker, campaign_slug: str | None,
+                      after_id: int = 0) -> bool:
+        try:
+            self._regen.get_nowait()
+        except queue.Empty:
+            return False
+        # Find and delete the most recent assistant message (rows are tuples — init_db lacks row_factory)
+        last_asst = conn.execute(
+            "SELECT id FROM messages WHERE npc_name=? AND campaign_slug=? AND role='assistant'"
+            " ORDER BY id DESC LIMIT 1",
+            (npc_slug, campaign_slug),
+        ).fetchone()
+        if last_asst:
+            conn.execute("DELETE FROM messages WHERE id=?", (last_asst[0],))
+            conn.commit()
+        # Find the last user message (id + content) to replay
+        last_user = conn.execute(
+            "SELECT id, content FROM messages WHERE npc_name=? AND campaign_slug=? AND role='user'"
+            " ORDER BY id DESC LIMIT 1",
+            (npc_slug, campaign_slug),
+        ).fetchone()
+        if not last_user:
+            return True
+        last_user_id, user_text = last_user[0], last_user[1]
+        hist_limit = self.history_window if after_id > 0 else self.memory_limit
+        # Exclude the last user message from history so it isn't double-fed to the LLM
+        history = load_history(conn, npc_slug, limit=hist_limit,
+                               campaign_slug=campaign_slug, after_id=after_id,
+                               before_id=last_user_id)
+        self._emit("status", "thinking")
+        try:
+            response = self._generate_response(system_prompt, history, user_text, voice, speaker)
+        except Exception as exc:
+            self._emit("error", str(exc))
+            return True
+        save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug)
+        return True
+
+    def _rebuild_prompt_if_dirty(self, npc: dict, campaign_context: str,
+                                  world_entries: list, summary_text: str,
+                                  system_prompt: str) -> str:
+        if self._flags_dirty:
+            self._flags_dirty = False
+            return self._build_system_prompt(npc, campaign_context, world_entries, summary_text)
+        return system_prompt
 
     def _run_summarize(self, conn, npc_slug, campaign_slug, npc, campaign_context,
                        world_entries, summary_text, summary_after_id, system_prompt):
@@ -313,8 +467,10 @@ class PipelineService:
             conn = init_db()
             voice = npc["voice"]
             speaker = npc.get("speaker")
+            self._npc_state_flags = dict(npc.get("state_flags") or {})
+            self._flags_dirty = False
 
-            self._emit("started", npc["name"])
+            self._emit("started", npc["name"], slug=npc_slug)
             self._emit("status", "loading")
 
             with self._whisper_lock:
@@ -342,26 +498,58 @@ class PipelineService:
             speak(npc["greeting"], voice, speaker, lead_silence_ms=self.lead_silence_ms)
 
             while not self._stop.is_set():
-                handled, _, _ = self._handle_inject(conn, npc, npc_slug, system_prompt, voice, speaker,
-                                                    campaign_slug, after_id=summary_after_id)
-                if handled:
+                # Process any inject, text-input, or regen before going to the mic
+                if self._handle_inject(conn, npc, npc_slug, system_prompt, voice, speaker,
+                                       campaign_slug, after_id=summary_after_id):
                     summary_text, summary_after_id, system_prompt = self._run_summarize(
                         conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
                         summary_text, summary_after_id, system_prompt,
                     )
                     continue
 
+                if self._handle_text_input(conn, npc, npc_slug, system_prompt, voice, speaker,
+                                           campaign_slug, after_id=summary_after_id):
+                    summary_text, summary_after_id, system_prompt = self._run_summarize(
+                        conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
+                        summary_text, summary_after_id, system_prompt,
+                    )
+                    continue
+
+                if self._handle_regen(conn, npc, npc_slug, system_prompt, voice, speaker,
+                                      campaign_slug, after_id=summary_after_id):
+                    continue
+
+                system_prompt = self._rebuild_prompt_if_dirty(
+                    npc, campaign_context, world_entries, summary_text, system_prompt
+                )
+
                 if self.ptt_mode:
                     self._emit("status", "ptt_ready")
                     while not self._stop.is_set() and not self._ptt_start.is_set():
-                        handled, _, _ = self._handle_inject(conn, npc, npc_slug, system_prompt, voice, speaker,
-                                                            campaign_slug, after_id=summary_after_id)
-                        if handled:
+                        # Rebuild prompt if flags changed while waiting
+                        system_prompt = self._rebuild_prompt_if_dirty(
+                            npc, campaign_context, world_entries, summary_text, system_prompt
+                        )
+                        if self._handle_inject(conn, npc, npc_slug, system_prompt, voice, speaker,
+                                               campaign_slug, after_id=summary_after_id):
                             summary_text, summary_after_id, system_prompt = self._run_summarize(
                                 conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
                                 summary_text, summary_after_id, system_prompt,
                             )
                             self._emit("status", "ptt_ready")
+                            continue
+                        if self._handle_text_input(conn, npc, npc_slug, system_prompt, voice, speaker,
+                                                   campaign_slug, after_id=summary_after_id):
+                            summary_text, summary_after_id, system_prompt = self._run_summarize(
+                                conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
+                                summary_text, summary_after_id, system_prompt,
+                            )
+                            self._emit("status", "ptt_ready")
+                            continue
+                        if self._handle_regen(conn, npc, npc_slug, system_prompt, voice, speaker,
+                                              campaign_slug, after_id=summary_after_id):
+                            self._emit("status", "ptt_ready")
+                            continue
                         time.sleep(0.05)
                     if self._stop.is_set():
                         break
@@ -369,7 +557,8 @@ class PipelineService:
                     self._ptt_stop.clear()
                     self._emit("status", "recording")
                     try:
-                        audio = record_ptt(self._ptt_stop, stop_event=self._stop)
+                        audio = record_ptt(self._ptt_stop, stop_event=self._stop,
+                                           on_chunk=lambda rms: self._emit("vu", f"{rms:.4f}"))
                     except Exception as exc:
                         self._emit("error", _audio_device_error(exc))
                         time.sleep(1)
@@ -377,9 +566,14 @@ class PipelineService:
                     self._ptt_stop.clear()
                 else:
                     self._emit("status", "listening")
+                    self._text_input_wake.clear()
                     try:
-                        audio = record_until_silence(stop_event=self._stop,
-                                                     silence_threshold=self.silence_threshold)
+                        audio = record_until_silence(
+                            stop_event=self._stop,
+                            silence_threshold=self.silence_threshold,
+                            on_chunk=lambda rms: self._emit("vu", f"{rms:.4f}"),
+                            text_input_wake=self._text_input_wake,
+                        )
                     except Exception as exc:
                         self._emit("error", _audio_device_error(exc))
                         time.sleep(1)
@@ -434,5 +628,10 @@ class PipelineService:
                 self.campaign_slug = None
                 self.mood = "neutral"
                 self.ptt_mode = False
+                # verbosity and scene_mode are user preferences — NOT reset here.
+                # They persist across sessions like streaming_tts.
+                self._npc_state_flags = {}
+                self._flags_dirty = False
+                self._last_audio = None
             if conn:
                 conn.close()

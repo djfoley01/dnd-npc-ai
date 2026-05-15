@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -28,7 +29,7 @@ class _WsRejectFilter(logging.Filter):
 logging.getLogger("uvicorn.error").addFilter(_WsRejectFilter())
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -225,7 +226,7 @@ def _controls_ctx(conn: sqlite3.Connection | None = None) -> dict:
         if active:
             npc_dir = NPC_PROFILES_DIR / active["slug"]
             if npc_dir.exists():
-                for p in sorted(npc_dir.glob("*.json")):
+                for p in _sorted_npcs(active["slug"], npc_dir):
                     try:
                         with open(p) as f:
                             data = json.load(f)
@@ -245,13 +246,109 @@ def _controls_ctx(conn: sqlite3.Connection | None = None) -> dict:
         "mood": pipeline_service.mood,
         "active_campaign_name": active["name"] if active else None,
         "active_campaign_slug": active["slug"] if active else None,
+        "verbosity": pipeline_service.verbosity,
+        "scene_mode": pipeline_service.scene_mode,
     }
+
+
+def _load_npc_order(campaign_slug: str) -> list[str]:
+    # Deliberately not .json so it never matches *.json globs
+    order_file = NPC_PROFILES_DIR / campaign_slug / "_npc_order"
+    try:
+        with open(order_file) as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def _save_npc_order(campaign_slug: str, order: list[str]):
+    order_file = NPC_PROFILES_DIR / campaign_slug / "_npc_order"
+    order_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(order_file, "w") as f:
+        json.dump(order, f)
+
+
+def _sorted_npcs(campaign_slug: str, npc_dir: Path) -> list[Path]:
+    """Return NPC JSON paths sorted by saved order, with unknowns appended alphabetically."""
+    all_paths = {p.stem: p for p in npc_dir.glob("*.json")}
+    order = [s for s in _load_npc_order(campaign_slug) if s in all_paths]
+    ordered = [all_paths.pop(s) for s in order]
+    ordered += sorted(all_paths.values())
+    return ordered
 
 
 def _npc_dir(campaign_slug: str) -> Path:
     d = NPC_PROFILES_DIR / campaign_slug
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+_PORTRAIT_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+
+_PORTRAIT_MAGIC: dict[str, list[tuple[int, bytes]]] = {
+    ".jpg":  [(0, b"\xff\xd8\xff")],
+    ".jpeg": [(0, b"\xff\xd8\xff")],
+    ".png":  [(0, b"\x89PNG\r\n\x1a\n")],
+    ".webp": [(0, b"RIFF"), (8, b"WEBP")],
+    ".gif":  [(0, b"GIF8")],
+}
+
+
+def _check_image_magic(content: bytes, ext: str) -> bool:
+    for offset, magic in _PORTRAIT_MAGIC.get(ext, []):
+        if content[offset : offset + len(magic)] != magic:
+            return False
+    return True
+
+
+def _portrait_path(campaign_slug: str, npc_slug: str) -> Path | None:
+    """Return the portrait file path if one exists, else None."""
+    safe_camp = re.sub(r"[^a-z0-9_]", "_", campaign_slug.lower()).strip("_") or "campaign"
+    safe_slug = _safe_npc_slug(npc_slug)
+    portraits_dir = (NPC_PROFILES_DIR / safe_camp / "portraits").resolve()
+    for ext in _PORTRAIT_EXTS:
+        p = (portraits_dir / f"{safe_slug}{ext}").resolve()
+        if not str(p).startswith(str(portraits_dir) + os.sep):
+            continue
+        if p.exists():
+            return p
+    return None
+
+
+def _export_portrait(portrait: Path) -> tuple[bytes | None, str]:
+    """Return (bytes, ext) for export. Large files are recompressed to JPEG to stay portable."""
+    _2MB = 2 * 1024 * 1024
+    try:
+        raw = portrait.read_bytes()
+    except Exception:
+        return None, ""
+    if len(raw) <= _2MB:
+        return raw, portrait.suffix.lower()
+    # Recompress to JPEG — reduces most AI-generated PNGs from 5-10 MB to well under 1 MB
+    try:
+        from PIL import Image
+        import io as _io
+        img = Image.open(_io.BytesIO(raw)).convert("RGB")
+        out = _io.BytesIO()
+        for quality in (88, 75, 60):
+            out.seek(0); out.truncate()
+            img.save(out, format="JPEG", quality=quality, optimize=True)
+            if out.tell() <= _2MB:
+                return out.getvalue(), ".jpg"
+        # Extremely large image still over 2MB at quality 60 — omit rather than bloat the export
+        return None, ""
+    except Exception:
+        return None, ""
+
+
+def _card_ctx(campaign_slug: str, npc_slug: str, npc: dict, voices: list, other_campaigns: list) -> dict:
+    """Build the context dict for npc_card.html, including portrait flag."""
+    return {
+        "npc": npc,
+        "voices": voices,
+        "other_campaigns": other_campaigns,
+        "has_portrait": _portrait_path(campaign_slug, npc_slug) is not None,
+    }
 
 
 def _ok(msg: str) -> HTMLResponse:
@@ -304,6 +401,15 @@ async def lifespan(app: FastAPI):
             api_key if api_key else None,
             rows.get("gemini_model") or None,
         )
+    if "verbosity" in rows:
+        pipeline_service.set_verbosity(rows["verbosity"])
+    if "scene_mode" in rows:
+        pipeline_service.set_scene_mode(rows["scene_mode"] == "1")
+    if "volume" in rows:
+        try:
+            pipeline_service.set_volume(float(rows["volume"]))
+        except ValueError:
+            pass
     conn.close()
     broadcast_task = asyncio.create_task(_broadcast_events())
     whisper_task = asyncio.create_task(asyncio.to_thread(pipeline_service.preload_whisper))
@@ -331,8 +437,12 @@ async def _broadcast_events():
         # Always drain to prevent unbounded queue growth, even with no clients
         events = pipeline_service.get_events()
         if events:
-            _recent_events.extend(events)
-            del _recent_events[:-_RECENT_EVENT_LIMIT]
+            # VU events are ephemeral — exclude them from the replay buffer so
+            # reconnecting clients see actual transcript, not a wall of meter readings.
+            non_vu = [e for e in events if e.get("type") != "vu"]
+            if non_vu:
+                _recent_events.extend(non_vu)
+                del _recent_events[:-_RECENT_EVENT_LIMIT]
         if not events or not active_connections:
             continue
         dead = set()
@@ -379,7 +489,10 @@ async def ws_endpoint(ws: WebSocket):
 
 @app.get("/", response_class=HTMLResponse)
 async def session_page(request: Request):
-    return t(request, "session.html", _controls_ctx())
+    ctx = _controls_ctx()
+    ctx["silence_threshold"] = pipeline_service.silence_threshold
+    ctx["pipeline_service_volume"] = pipeline_service.volume
+    return t(request, "session.html", ctx)
 
 
 @app.get("/npcs", response_class=HTMLResponse)
@@ -391,11 +504,12 @@ async def npcs_page(request: Request):
         npcs = []
         npc_dir = NPC_PROFILES_DIR / active["slug"]
         if npc_dir.exists():
-            for path in sorted(npc_dir.glob("*.json")):
+            for path in _sorted_npcs(active["slug"], npc_dir):
                 try:
                     with open(path) as f:
                         npc = json.load(f)
                     npc["_slug"] = path.stem
+                    npc["_has_portrait"] = _portrait_path(active["slug"], path.stem) is not None
                     npcs.append(npc)
                 except Exception:
                     continue
@@ -504,6 +618,7 @@ async def npc_edit_form(request: Request, slug: str):
     with open(path) as f:
         npc = json.load(f)
     npc["_slug"] = path.stem
+    npc["_has_portrait"] = _portrait_path(active["slug"], path.stem) is not None
     voices = [p.stem for p in sorted(VOICES_DIR.glob("*.onnx"))]
     return t(request, "partials/npc_form.html", {"npc": npc, "voices": voices})
 
@@ -528,7 +643,8 @@ async def npc_card_partial(request: Request, slug: str):
         npc = json.load(f)
     npc["_slug"] = path.stem
     voices = [p.stem for p in sorted(VOICES_DIR.glob("*.onnx"))]
-    return t(request, "partials/npc_card.html", {"npc": npc, "voices": voices, "other_campaigns": other_campaigns})
+    return t(request, "partials/npc_card.html",
+             _card_ctx(active["slug"], safe_slug, npc, voices, other_campaigns))
 
 
 def _npc_from_form(form) -> tuple[dict, str]:
@@ -579,7 +695,12 @@ async def create_npc(request: Request):
         npc, slug = _npc_from_form(form)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    with open(_npc_dir(active["slug"]) / f"{slug}.json", "w") as f:
+    npc_dir_path = _npc_dir(active["slug"])
+    base_slug, n = slug, 2
+    while (npc_dir_path / f"{slug}.json").exists():
+        slug = f"{base_slug}_{n}"
+        n += 1
+    with open(npc_dir_path / f"{slug}.json", "w") as f:
         json.dump(npc, f, indent=2)
     return RedirectResponse("/npcs", status_code=303)
 
@@ -612,7 +733,8 @@ async def update_npc(request: Request, slug: str):
         json.dump(npc, f, indent=2)
     npc["_slug"] = safe_slug
     voices = [p.stem for p in sorted(VOICES_DIR.glob("*.onnx"))]
-    return t(request, "partials/npc_card.html", {"npc": npc, "voices": voices, "other_campaigns": other_campaigns})
+    return t(request, "partials/npc_card.html",
+             _card_ctx(active["slug"], safe_slug, npc, voices, other_campaigns))
 
 
 @app.delete("/api/npcs/{slug}")
@@ -637,6 +759,9 @@ async def delete_npc(slug: str):
     conn.close()
     if path.exists():
         path.unlink()
+    portrait = _portrait_path(active["slug"], safe_slug)
+    if portrait:
+        portrait.unlink()
     return Response(status_code=200)
 
 
@@ -659,6 +784,179 @@ async def copy_npc(request: Request, slug: str):
     dest = _npc_dir(target_slug) / f"{safe_slug}.json"
     shutil.copy2(src, dest)
     return _ok("Copied")
+
+
+@app.get("/npcs/{slug}/duplicate", response_class=HTMLResponse)
+async def npc_duplicate_form(request: Request, slug: str):
+    conn = get_db()
+    active = _active_campaign(conn)
+    conn.close()
+    if not active:
+        raise HTTPException(400, "No active campaign")
+    safe_slug = _safe_npc_slug(slug)
+    path = _resolve_npc_path(active["slug"], safe_slug)
+    if not path.exists():
+        raise HTTPException(404)
+    with open(path) as f:
+        npc = json.load(f)
+    npc["name"] = f"Copy of {npc['name']}"
+    # Strip runtime-only fields so the create form starts clean
+    for _k in ("_slug", "_has_portrait", "state_flags"):
+        npc.pop(_k, None)
+    voices = [p.stem for p in sorted(VOICES_DIR.glob("*.onnx"))]
+    return t(request, "partials/npc_form.html", {"npc": npc, "voices": voices})
+
+
+_PORTRAIT_MEDIA = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif",
+}
+
+@app.get("/api/npcs/{slug}/portrait")
+async def get_npc_portrait(slug: str):
+    conn = get_db()
+    active = _active_campaign(conn)
+    conn.close()
+    if not active:
+        raise HTTPException(404)
+    safe_slug = _safe_npc_slug(slug)
+    p = _portrait_path(active["slug"], safe_slug)
+    if not p:
+        raise HTTPException(404)
+    return FileResponse(
+        str(p),
+        media_type=_PORTRAIT_MEDIA.get(p.suffix.lower(), "image/jpeg"),
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.post("/api/npcs/{slug}/portrait", response_class=HTMLResponse)
+async def upload_npc_portrait(request: Request, slug: str, file: UploadFile = File(...)):
+    conn = get_db()
+    active = _active_campaign(conn)
+    other_campaigns = [
+        dict(c) for c in conn.execute(
+            "SELECT name, slug FROM campaigns WHERE slug != ? ORDER BY name", (active["slug"],)
+        ).fetchall()
+    ] if active else []
+    conn.close()
+    if not active:
+        raise HTTPException(400, "No active campaign")
+    safe_slug = _safe_npc_slug(slug)
+    npc_path = _resolve_npc_path(active["slug"], safe_slug)
+    if not npc_path.exists():
+        raise HTTPException(404)
+    def _upload_err(msg: str) -> HTMLResponse:
+        return HTMLResponse(f'<span class="save-error">{msg}</span>')
+
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in _PORTRAIT_EXTS:
+        return _upload_err("Unsupported format — use JPG, PNG, WebP, or GIF")
+    MAX_PORTRAIT_BYTES = 10 * 1024 * 1024
+    content = await file.read(MAX_PORTRAIT_BYTES + 1)
+    if len(content) == 0:
+        return _upload_err("Upload is empty")
+    if len(content) > MAX_PORTRAIT_BYTES:
+        return _upload_err("Portrait too large (max 10 MB)")
+    if not _check_image_magic(content, ext):
+        return _upload_err("File content does not match the declared image type")
+    portraits_dir = NPC_PROFILES_DIR / active["slug"] / "portraits"
+    portraits_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any existing portrait (all extensions) only after validation passes
+    for old_ext in _PORTRAIT_EXTS:
+        old = portraits_dir / f"{safe_slug}{old_ext}"
+        if old.exists():
+            old.unlink()
+    portrait_file = portraits_dir / f"{safe_slug}{ext}"
+    portrait_file.write_bytes(content)
+    with open(npc_path) as f:
+        npc = json.load(f)
+    npc["_slug"] = safe_slug
+    voices = [p.stem for p in sorted(VOICES_DIR.glob("*.onnx"))]
+    # Retarget to the full card so the success response replaces the edit form/card correctly
+    response = t(request, "partials/npc_card.html",
+                 _card_ctx(active["slug"], safe_slug, npc, voices, other_campaigns))
+    response.headers["HX-Retarget"] = f"#npc-{safe_slug}"
+    response.headers["HX-Reswap"] = "outerHTML"
+    return response
+
+
+@app.delete("/api/npcs/{slug}/portrait", response_class=HTMLResponse)
+async def delete_npc_portrait(request: Request, slug: str):
+    conn = get_db()
+    active = _active_campaign(conn)
+    other_campaigns = [
+        dict(c) for c in conn.execute(
+            "SELECT name, slug FROM campaigns WHERE slug != ? ORDER BY name", (active["slug"],)
+        ).fetchall()
+    ] if active else []
+    conn.close()
+    if not active:
+        raise HTTPException(400, "No active campaign")
+    safe_slug = _safe_npc_slug(slug)
+    npc_path = _resolve_npc_path(active["slug"], safe_slug)
+    if not npc_path.exists():
+        raise HTTPException(404)
+    p = _portrait_path(active["slug"], safe_slug)
+    if p:
+        p.unlink()
+    with open(npc_path) as f:
+        npc = json.load(f)
+    npc["_slug"] = safe_slug
+    voices = [p.stem for p in sorted(VOICES_DIR.glob("*.onnx"))]
+    return t(request, "partials/npc_card.html",
+             _card_ctx(active["slug"], safe_slug, npc, voices, other_campaigns))
+
+
+@app.post("/api/npcs/{slug}/move", response_class=HTMLResponse)
+async def move_npc(request: Request, slug: str):
+    form = await request.form()
+    direction = str(form.get("direction", ""))
+    if direction not in ("up", "down"):
+        raise HTTPException(400, "direction must be 'up' or 'down'")
+    conn = get_db()
+    active = _active_campaign(conn)
+    other_campaigns = [
+        dict(c) for c in conn.execute(
+            "SELECT name, slug FROM campaigns WHERE slug != ? ORDER BY name",
+            (active["slug"],),
+        ).fetchall()
+    ] if active else []
+    conn.close()
+    if not active:
+        raise HTTPException(400, "No active campaign")
+    camp_slug = active["slug"]
+    npc_dir = NPC_PROFILES_DIR / camp_slug
+    safe_slug = _safe_npc_slug(slug)
+    all_paths = _sorted_npcs(camp_slug, npc_dir)
+    slugs = [p.stem for p in all_paths]
+    if safe_slug not in slugs:
+        raise HTTPException(404)
+    idx = slugs.index(safe_slug)
+    if direction == "up" and idx > 0:
+        slugs[idx], slugs[idx - 1] = slugs[idx - 1], slugs[idx]
+    elif direction == "down" and idx < len(slugs) - 1:
+        slugs[idx], slugs[idx + 1] = slugs[idx + 1], slugs[idx]
+    _save_npc_order(camp_slug, slugs)
+    # Return the full updated NPC grid
+    npcs = []
+    for s in slugs:
+        path = npc_dir / f"{s}.json"
+        try:
+            with open(path) as f:
+                npc = json.load(f)
+            npc["_slug"] = s
+            npc["_has_portrait"] = _portrait_path(camp_slug, s) is not None
+            npcs.append(npc)
+        except Exception:
+            continue
+    voices = [p.stem for p in sorted(VOICES_DIR.glob("*.onnx"))]
+    rows = []
+    for npc in npcs:
+        s = npc["_slug"]
+        rows.append(t(request, "partials/npc_card.html",
+                      _card_ctx(camp_slug, s, npc, voices, other_campaigns)).body.decode())
+    return HTMLResponse("".join(rows))
 
 
 @app.get("/api/voices/{stem}/info")
@@ -1089,10 +1387,17 @@ async def export_data():
         npc_dir = NPC_PROFILES_DIR / c["slug"]
         npcs = []
         if npc_dir.exists():
-            for path in sorted(npc_dir.glob("*.json")):
+            for path in _sorted_npcs(c["slug"], npc_dir):
                 try:
                     with open(path) as f:
-                        npcs.append({"slug": path.stem, **json.load(f)})
+                        npc_data = {"slug": path.stem, **json.load(f)}
+                    portrait = _portrait_path(c["slug"], path.stem)
+                    if portrait:
+                        portrait_bytes, portrait_ext = _export_portrait(portrait)
+                        if portrait_bytes:
+                            npc_data["_portrait_b64"] = base64.b64encode(portrait_bytes).decode()
+                            npc_data["_portrait_ext"] = portrait_ext
+                    npcs.append(npc_data)
                 except Exception:
                     continue
         campaigns.append({
@@ -1115,10 +1420,10 @@ async def export_data():
 
 @app.post("/api/import", response_class=HTMLResponse)
 async def import_data(file: UploadFile = File(...)):
-    MAX_BYTES = 10 * 1024 * 1024  # 10 MB
+    MAX_BYTES = 200 * 1024 * 1024  # 200 MB (portraits included as base64)
     content = await file.read(MAX_BYTES + 1)
     if len(content) > MAX_BYTES:
-        return _err("File too large (max 10 MB)")
+        return _err("File too large (max 200 MB)")
     try:
         data = json.loads(content)
     except Exception:
@@ -1225,8 +1530,19 @@ async def import_data(file: UploadFile = File(...)):
                     npc = dict(npc)
                     raw_slug = npc.pop("slug", None) or npc.get("name", "npc")
                     slug = _safe_npc_slug(raw_slug)
+                    portrait_b64 = npc.pop("_portrait_b64", None)
+                    portrait_ext = npc.pop("_portrait_ext", None)
                     with open(npc_dir / f"{slug}.json", "w") as f:
                         json.dump(npc, f, indent=2)
+                    if portrait_b64 and portrait_ext and portrait_ext in _PORTRAIT_EXTS:
+                        try:
+                            portraits_dir = NPC_PROFILES_DIR / camp_slug / "portraits"
+                            portraits_dir.mkdir(parents=True, exist_ok=True)
+                            (portraits_dir / f"{slug}{portrait_ext}").write_bytes(
+                                base64.b64decode(portrait_b64)
+                            )
+                        except Exception:
+                            pass
                     npc_count += 1
             campaign_count += 1
 
@@ -1291,6 +1607,89 @@ async def inject_dm_note(request: Request):
     return Response(status_code=200)
 
 
+_FLAG_KEY_RE = re.compile(r'^[\w\s\-]+$')  # allow word chars, spaces, hyphens
+
+def _sanitize_flag_key(raw: str) -> str:
+    """Strip leading/trailing whitespace, reject keys with control chars or path separators."""
+    key = raw.strip()[:80]
+    if not key or not _FLAG_KEY_RE.match(key):
+        return ""
+    return key
+
+def _sanitize_flag_value(raw: str) -> str:
+    """Strip leading/trailing whitespace and collapse internal newlines."""
+    return " ".join(raw.strip()[:400].splitlines()).strip()
+
+
+def _save_npc_flags(slug: str, camp: str, flags: dict) -> bool:
+    """Persist updated flags to an NPC's JSON file. Returns False if NPC not found or unreadable."""
+    if not slug or not camp:
+        return False
+    path = _resolve_npc_path(camp, slug)
+    if not path.exists():
+        return False
+    try:
+        with open(path) as f:
+            npc = json.load(f)
+    except Exception:
+        return False
+    if flags:
+        npc["state_flags"] = flags
+    else:
+        npc.pop("state_flags", None)
+    with open(path, "w") as f:
+        json.dump(npc, f, indent=2)
+    return True
+
+
+MAX_TEXT_INPUT_LEN = 2000
+
+@app.post("/api/session/text_input")
+async def text_input(request: Request):
+    data = await request.json()
+    message = data.get("message", "").strip()[:MAX_TEXT_INPUT_LEN]
+    if not pipeline_service.is_running:
+        return Response(status_code=409)
+    if message:
+        if not pipeline_service.text_input(message):
+            return Response(status_code=503)  # queue full
+    return Response(status_code=200)
+
+
+@app.post("/api/session/flags", response_class=HTMLResponse)
+async def set_npc_flag(request: Request):
+    data = await request.json()
+    key = _sanitize_flag_key(str(data.get("key", "")))
+    value = _sanitize_flag_value(str(data.get("value", "")))
+    if not key:
+        return _err("Key must contain only letters, numbers, spaces, or hyphens")
+    if not pipeline_service.is_running:
+        return _err("No active session")
+    # Capture identity atomically before modifying; guards against a concurrent session switch
+    slug, camp = pipeline_service.get_session_identity()
+    if not slug or not camp:
+        return _err("No active NPC")
+    flags = pipeline_service.get_npc_flags()
+    flags[key] = value
+    pipeline_service.update_npc_flags(flags)
+    _save_npc_flags(slug, camp, flags)
+    return t(request, "partials/npc_flags.html", {"flags": flags})
+
+
+@app.delete("/api/session/flags/{key}", response_class=HTMLResponse)
+async def delete_npc_flag(request: Request, key: str):
+    if not pipeline_service.is_running:
+        return _err("No active session")
+    slug, camp = pipeline_service.get_session_identity()
+    if not slug or not camp:
+        return _err("No active NPC")
+    flags = pipeline_service.get_npc_flags()
+    flags.pop(key, None)
+    pipeline_service.update_npc_flags(flags)
+    _save_npc_flags(slug, camp, flags)
+    return t(request, "partials/npc_flags.html", {"flags": flags})
+
+
 @app.post("/api/session/mode", response_class=HTMLResponse)
 async def set_mode(request: Request, mode: str = Form(...)):
     pipeline_service.set_mode(mode)
@@ -1301,6 +1700,67 @@ async def set_mode(request: Request, mode: str = Form(...)):
 async def set_mood(request: Request, mood: str = Form(...)):
     pipeline_service.set_mood(mood)
     return t(request, "partials/session_controls.html", _controls_ctx())
+
+
+@app.post("/api/session/scene", response_class=HTMLResponse)
+async def set_scene_mode(request: Request, enabled: str = Form(...)):
+    on = enabled == "1"
+    pipeline_service.set_scene_mode(on)
+    conn = get_db()
+    conn.execute(
+        "INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('scene_mode', ?)",
+        ("1" if on else "0"),
+    )
+    conn.commit()
+    conn.close()
+    return t(request, "partials/session_controls.html", _controls_ctx())
+
+
+@app.post("/api/session/verbosity", response_class=HTMLResponse)
+async def set_verbosity(request: Request, verbosity: str = Form(...)):
+    pipeline_service.set_verbosity(verbosity)
+    conn = get_db()
+    conn.execute(
+        "INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('verbosity', ?)",
+        (verbosity,),
+    )
+    conn.commit()
+    conn.close()
+    return t(request, "partials/session_controls.html", _controls_ctx())
+
+
+@app.post("/api/session/volume", response_class=HTMLResponse)
+async def set_volume(request: Request):
+    data = await request.json()
+    try:
+        v = float(data.get("volume", 1.0))
+    except (ValueError, TypeError):
+        return _err("Invalid volume")
+    pipeline_service.set_volume(v)
+    conn = get_db()
+    conn.execute(
+        "INSERT OR REPLACE INTO campaign_settings (key, value) VALUES ('volume', ?)",
+        (str(round(v, 2)),),
+    )
+    conn.commit()
+    conn.close()
+    return Response(status_code=200)
+
+
+@app.get("/api/session/replay")
+async def replay_last_audio():
+    audio = pipeline_service.last_audio
+    if not audio:
+        raise HTTPException(404, "No audio to replay")
+    return Response(content=audio, media_type="audio/wav")
+
+
+@app.post("/api/session/regenerate")
+async def regenerate_response():
+    if not pipeline_service.is_running:
+        raise HTTPException(503, "No session running")
+    pipeline_service.regenerate()
+    return Response(status_code=200)
 
 
 @app.post("/api/session/ptt/start")
@@ -1355,6 +1815,80 @@ async def npc_history_page(request: Request, slug: str):
         "campaign": dict(active), "summary": summary,
         "after_id": after_id, "covered_count": covered_count,
     })
+
+
+@app.get("/api/npcs/{slug}/history/export")
+async def export_npc_history(slug: str):
+    conn = get_db()
+    active = _active_campaign(conn)
+    if not active:
+        conn.close()
+        raise HTTPException(400, "No active campaign")
+    safe_slug = _safe_npc_slug(slug)
+    path = _resolve_npc_path(active["slug"], safe_slug)
+    if not path.exists():
+        conn.close()
+        raise HTTPException(404)
+    with open(path) as f:
+        npc = json.load(f)
+    summary_row = conn.execute(
+        "SELECT summary, covers_through_id, created_at FROM npc_summaries"
+        " WHERE npc_name=? AND campaign_slug=? ORDER BY id DESC LIMIT 1",
+        (safe_slug, active["slug"]),
+    ).fetchone()
+    summary = dict(summary_row) if summary_row else None
+    after_id = (summary["covers_through_id"] or 0) if summary else 0
+    covered_count = 0
+    if after_id:
+        covered_count = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE npc_name=? AND campaign_slug=? AND id <= ?",
+            (safe_slug, active["slug"], after_id),
+        ).fetchone()[0]
+    messages = [dict(r) for r in conn.execute(
+        "SELECT role, content, timestamp FROM messages"
+        " WHERE npc_name=? AND campaign_slug=? ORDER BY id",
+        (safe_slug, active["slug"]),
+    ).fetchall()]
+    conn.close()
+
+    lines = [
+        f"# {npc['name']} — Conversation History",
+        f"",
+        f"**Campaign:** {active['name']}  ",
+        f"**Exported:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+        f"",
+        "---",
+        "",
+    ]
+    if summary:
+        lines += [
+            "## Memory Summary",
+            f"*{covered_count} message{'s' if covered_count != 1 else ''} compressed into this summary*",
+            "",
+            summary["summary"],
+            "",
+            "---",
+            "",
+        ]
+    if messages:
+        lines.append("## Conversation")
+        lines.append("")
+        for msg in messages:
+            ts = (msg["timestamp"] or "")[:16].replace("T", " ")
+            speaker = "Player" if msg["role"] == "user" else npc["name"]
+            lines.append(f"**{speaker}** _{ts}_")
+            lines.append(msg["content"])
+            lines.append("")
+    else:
+        lines.append("*No conversation history yet.*")
+
+    content = "\n".join(lines)
+    filename = f"{safe_slug}-history.md"
+    return Response(
+        content=content,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.delete("/api/npcs/{slug}/history")

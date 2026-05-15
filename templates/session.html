@@ -7,11 +7,38 @@
     {% include "partials/session_controls.html" %}
 
     <div class="inject-panel">
+      <h3>Volume</h3>
+      <div style="display:flex;align-items:center;gap:10px">
+        <span style="font-size:.8rem;color:var(--muted)">🔇</span>
+        <input type="range" id="volume-slider" min="0" max="200" step="5"
+               value="{{ (pipeline_service_volume * 100) | int if pipeline_service_volume is defined else 100 }}"
+               style="flex:1" oninput="onVolumeChange(this.value)">
+        <span style="font-size:.8rem;color:var(--muted)">🔊</span>
+        <span id="volume-pct" style="font-size:.8rem;color:var(--muted);min-width:32px;text-align:right">
+          {{ (pipeline_service_volume * 100) | int if pipeline_service_volume is defined else 100 }}%
+        </span>
+      </div>
+    </div>
+
+    <div class="inject-panel">
       <h3>DM Inject</h3>
       <p class="hint">Send a private note mid-conversation. The NPC incorporates it naturally.</p>
       <textarea id="inject-text" placeholder="e.g. You recognise this person as the mayor's nephew." rows="4"></textarea>
       <button id="inject-btn" onclick="sendInject()">Send to NPC</button>
       <p class="hint" style="margin-top:4px">Ctrl+Enter to send</p>
+    </div>
+
+    <div class="inject-panel" id="flags-panel">
+      <h3>NPC State</h3>
+      <p class="hint">Persistent facts added to the NPC's prompt for the rest of the session. Examples: <em>Knows party name</em> → <em>The Sunblades</em>, or <em>Has been bribed</em> → <em>yes</em>.</p>
+      {% include "partials/npc_flags.html" %}
+      <form id="flag-add-form" style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap"
+            onsubmit="addFlag(event)">
+        <input id="flag-key-input" type="text" placeholder="e.g. Knows party name" style="flex:1;min-width:80px" maxlength="80">
+        <input id="flag-val-input" type="text" placeholder="e.g. The Sunblades" style="flex:2;min-width:100px" maxlength="400">
+        <button type="submit">Add</button>
+      </form>
+      <span id="flag-add-result" style="font-size:.8rem;margin-top:4px;display:block"></span>
     </div>
   </aside>
 
@@ -22,21 +49,42 @@
       {% if active_campaign_name %}
         <span class="campaign-context-badge">{{ active_campaign_name }}</span>
       {% endif %}
-      <span id="status-indicator" class="status-badge"></span>
+      <div style="display:flex;align-items:center;gap:8px;margin-left:auto">
+        <div id="vu-meter" style="display:none;width:60px;height:8px;background:var(--surface2);border-radius:4px;overflow:hidden">
+          <div id="vu-bar" style="height:100%;width:0%;background:var(--green);transition:width .08s linear;border-radius:4px"></div>
+        </div>
+        <span id="status-indicator" class="status-badge"></span>
+        <button id="clear-transcript-btn" class="btn-sm" onclick="clearTranscript()" title="Clear transcript">Clear</button>
+      </div>
     </div>
     <div id="transcript"></div>
+    <div id="transcript-actions" style="display:none;padding:6px 16px;gap:8px;align-items:center">
+      <button class="btn-sm" onclick="replayAudio()" title="Replay last NPC response">↺ Replay</button>
+      <button class="btn-sm" onclick="regenerateResponse()" title="Regenerate last NPC response">⟳ Regenerate</button>
+    </div>
+    <div class="text-input-row" id="text-input-row" {% if not is_running %}style="display:none"{% endif %}>
+      <input type="text" id="player-text-input"
+             placeholder="Type a player message and press Enter…"
+             autocomplete="off">
+      <button id="player-text-btn" onclick="sendTextInput()">Send</button>
+    </div>
   </section>
 
 </div>
 
 <script>
   let activeNpc = {{ active_npc | tojson }};
+  let activeNpcSlug = null;
+  // VU full-scale = 8× the silence threshold so the meter fills meaningfully at speech level
+  const vuScale = {{ silence_threshold }} * 8;
 
   const transcript = document.getElementById('transcript');
   const statusEl   = document.getElementById('status-indicator');
+  const transcriptActions = document.getElementById('transcript-actions');
 
   let ws, wsRetryDelay = 1000, _wsScheduled = false;
   let currentStatus = '';
+  let _volumeDebounce = null;
 
   function connectWs() {
     _wsScheduled = false;
@@ -80,12 +128,17 @@
         currentStatus = '';
         statusEl.textContent = '';
         statusEl.className = 'status-badge';
+        document.getElementById('text-input-row').style.display = 'none';
+      } else {
+        document.getElementById('text-input-row').style.display = '';
       }
       return;
     }
 
     if (msg.type === 'started') {
       activeNpc = msg.data;
+      activeNpcSlug = msg.slug || null;
+      document.getElementById('text-input-row').style.display = '';
       return;
     }
 
@@ -95,15 +148,33 @@
       const activeStates = ['ready', 'listening', 'ptt_ready'];
       statusEl.className = 'status-badge' + (activeStates.includes(msg.data) ? ' active' : '');
       if (msg.data === 'recording') statusEl.className = 'status-badge recording';
+      const vuMeter = document.getElementById('vu-meter');
+      const showVu = ['listening', 'recording'].includes(msg.data);
+      vuMeter.style.display = showVu ? 'block' : 'none';
+      if (!showVu) document.getElementById('vu-bar').style.width = '0%';
+      if (msg.data === 'idle') document.getElementById('text-input-row').style.display = 'none';
+      return;
+    }
+
+    if (msg.type === 'vu') {
+      const pct = Math.min(100, (parseFloat(msg.data) / vuScale) * 100);
+      document.getElementById('vu-bar').style.width = pct + '%';
       return;
     }
 
     const row = document.createElement('div');
     row.className = `message ${msg.type}`;
     const labels = { player: 'Player', npc: activeNpc || 'NPC', dm: 'DM Note', error: 'Error' };
-    row.innerHTML = `<span class="msg-label">${esc(labels[msg.type] || msg.type)}</span><span class="msg-text">${esc(msg.data)}</span>`;
+    let portraitHtml = '';
+    if (msg.type === 'npc' && activeNpcSlug) {
+      portraitHtml = `<img src="/api/npcs/${encodeURIComponent(activeNpcSlug)}/portrait" class="msg-portrait" onerror="this.style.display='none'" alt="">`;
+    }
+    row.innerHTML = `${portraitHtml}<span class="msg-label">${esc(labels[msg.type] || msg.type)}</span><span class="msg-text">${esc(msg.data)}</span>`;
     transcript.appendChild(row);
     transcript.scrollTop = transcript.scrollHeight;
+    if (msg.type === 'npc') {
+      transcriptActions.style.display = 'flex';
+    }
   }
 
   function esc(s) {
@@ -133,6 +204,59 @@
   document.getElementById('inject-text').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.ctrlKey) sendInject();
   });
+
+  // ── Player Text Input ──────────────────────────────────────────────────────────
+  function sendTextInput() {
+    const input = document.getElementById('player-text-input');
+    const btn = document.getElementById('player-text-btn');
+    const text = input.value.trim();
+    if (!text) return;
+    fetch('/api/session/text_input', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({message: text}),
+    }).then(r => {
+      if (r.status === 409) {
+        const orig = btn.textContent;
+        btn.textContent = '⚠ No session';
+        btn.disabled = true;
+        setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2000);
+      } else if (r.status === 503) {
+        const orig = btn.textContent;
+        btn.textContent = '⚠ Busy — retry';
+        btn.disabled = true;
+        setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2000);
+      }
+    }).catch(() => {});
+    input.value = '';
+  }
+
+  document.getElementById('player-text-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); sendTextInput(); }
+  });
+
+  // ── NPC State Flags ────────────────────────────────────────────────────────────
+  function addFlag(e) {
+    e.preventDefault();
+    const key = document.getElementById('flag-key-input').value.trim();
+    const value = document.getElementById('flag-val-input').value.trim();
+    const result = document.getElementById('flag-add-result');
+    if (!key) { result.innerHTML = '<span class="save-error">Key is required</span>'; return; }
+    fetch('/api/session/flags', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key, value}),
+    })
+      .then(r => r.text())
+      .then(html => {
+        document.getElementById('npc-flags-list').outerHTML = html;
+        document.getElementById('flag-key-input').value = '';
+        document.getElementById('flag-val-input').value = '';
+        result.innerHTML = '';
+        htmx.process(document.getElementById('npc-flags-list'));
+      })
+      .catch(() => { result.innerHTML = '<span class="save-error">Request failed</span>'; });
+  }
 
   // ── Push-to-Talk ───────────────────────────────────────────────────────────
   let pttActive = false;
@@ -180,5 +304,39 @@
       pttStop();
     }
   });
+
+  // ── Volume ─────────────────────────────────────────────────────────────────
+  function onVolumeChange(val) {
+    document.getElementById('volume-pct').textContent = val + '%';
+    clearTimeout(_volumeDebounce);
+    _volumeDebounce = setTimeout(() => {
+      fetch('/api/session/volume', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({volume: parseFloat(val) / 100}),
+      });
+    }, 300);
+  }
+
+  // ── Replay / Regenerate ────────────────────────────────────────────────────
+  function replayAudio() {
+    fetch('/api/session/replay')
+      .then(r => { if (!r.ok) throw new Error(); return r.blob(); })
+      .then(blob => new Audio(URL.createObjectURL(blob)).play())
+      .catch(() => {});
+  }
+
+  function regenerateResponse() {
+    fetch('/api/session/regenerate', {method: 'POST'})
+      .then(r => {
+        if (r.ok) transcriptActions.style.display = 'none';
+      }).catch(() => {});
+  }
+
+  // ── Clear Transcript ───────────────────────────────────────────────────────
+  function clearTranscript() {
+    transcript.innerHTML = '';
+    transcriptActions.style.display = 'none';
+  }
 </script>
 {% endblock %}
