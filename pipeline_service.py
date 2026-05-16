@@ -17,6 +17,8 @@ from pipeline import (
     build_summary,
     check_microphone,
     count_messages_since,
+    create_session,
+    end_session,
     get_messages_for_summary,
     init_db,
     load_history,
@@ -349,7 +351,7 @@ class PipelineService:
 
     def _handle_inject(self, conn, npc: dict, npc_slug: str, system_prompt: str,
                        voice: str, speaker, campaign_slug: str | None,
-                       after_id: int = 0) -> bool:
+                       after_id: int = 0, session_id: int | None = None) -> bool:
         try:
             injected = self._inject.get_nowait()
         except queue.Empty:
@@ -364,13 +366,13 @@ class PipelineService:
         except Exception as exc:
             self._emit("error", str(exc))
             return True
-        save_message(conn, npc_slug, "user", f"[DM: {injected}]", campaign_slug=campaign_slug)
-        save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug)
+        save_message(conn, npc_slug, "user", f"[DM: {injected}]", campaign_slug=campaign_slug, session_id=session_id)
+        save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug, session_id=session_id)
         return True
 
     def _handle_text_input(self, conn, npc: dict, npc_slug: str, system_prompt: str,
                            voice: str, speaker, campaign_slug: str | None,
-                           after_id: int = 0) -> bool:
+                           after_id: int = 0, session_id: int | None = None) -> bool:
         try:
             user_text = self._text_input.get_nowait()
         except queue.Empty:
@@ -384,32 +386,43 @@ class PipelineService:
         except Exception as exc:
             self._emit("error", str(exc))
             return True
-        save_message(conn, npc_slug, "user", user_text, campaign_slug=campaign_slug)
-        save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug)
+        save_message(conn, npc_slug, "user", user_text, campaign_slug=campaign_slug, session_id=session_id)
+        save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug, session_id=session_id)
         return True
 
     def _handle_regen(self, conn, npc: dict, npc_slug: str, system_prompt: str,
                       voice: str, speaker, campaign_slug: str | None,
-                      after_id: int = 0) -> bool:
+                      after_id: int = 0, session_id: int | None = None) -> bool:
         try:
             self._regen.get_nowait()
         except queue.Empty:
             return False
-        # Find and delete the most recent assistant message (rows are tuples — init_db lacks row_factory)
-        last_asst = conn.execute(
-            "SELECT id FROM messages WHERE npc_name=? AND campaign_slug=? AND role='assistant'"
-            " ORDER BY id DESC LIMIT 1",
-            (npc_slug, campaign_slug),
-        ).fetchone()
+        # Scope to the current session so regen never touches a previous session's messages.
+        # Falls back to campaign-wide query only if session_id is not yet set (shouldn't happen).
+        if session_id is not None:
+            asst_query = (
+                "SELECT id FROM messages WHERE session_id=? AND role='assistant' ORDER BY id DESC LIMIT 1"
+            )
+            asst_params = (session_id,)
+            user_query = (
+                "SELECT id, content FROM messages WHERE session_id=? AND role='user' ORDER BY id DESC LIMIT 1"
+            )
+            user_params = (session_id,)
+        else:
+            asst_query = (
+                "SELECT id FROM messages WHERE npc_name=? AND campaign_slug=? AND role='assistant' ORDER BY id DESC LIMIT 1"
+            )
+            asst_params = (npc_slug, campaign_slug)
+            user_query = (
+                "SELECT id, content FROM messages WHERE npc_name=? AND campaign_slug=? AND role='user' ORDER BY id DESC LIMIT 1"
+            )
+            user_params = (npc_slug, campaign_slug)
+
+        last_asst = conn.execute(asst_query, asst_params).fetchone()
         if last_asst:
             conn.execute("DELETE FROM messages WHERE id=?", (last_asst[0],))
             conn.commit()
-        # Find the last user message (id + content) to replay
-        last_user = conn.execute(
-            "SELECT id, content FROM messages WHERE npc_name=? AND campaign_slug=? AND role='user'"
-            " ORDER BY id DESC LIMIT 1",
-            (npc_slug, campaign_slug),
-        ).fetchone()
+        last_user = conn.execute(user_query, user_params).fetchone()
         if not last_user:
             return True
         last_user_id, user_text = last_user[0], last_user[1]
@@ -424,7 +437,7 @@ class PipelineService:
         except Exception as exc:
             self._emit("error", str(exc))
             return True
-        save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug)
+        save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug, session_id=session_id)
         return True
 
     def _rebuild_prompt_if_dirty(self, npc: dict, campaign_context: str,
@@ -459,12 +472,14 @@ class PipelineService:
         # npc_name is the file slug (stem), not the display name.
         # All DB operations use npc_name (slug) so history survives display-name renames.
         conn = None
+        session_id = None
         try:
             npc = load_npc(npc_name, campaign_slug)
             self.active_npc = npc["name"]       # display name for UI only
             self.active_npc_slug = npc_name     # slug for DB and switching
             npc_slug = npc_name
             conn = init_db()
+            session_id = create_session(conn, npc_slug, campaign_slug, npc["name"])
             voice = npc["voice"]
             speaker = npc.get("speaker")
             self._npc_state_flags = dict(npc.get("state_flags") or {})
@@ -500,7 +515,7 @@ class PipelineService:
             while not self._stop.is_set():
                 # Process any inject, text-input, or regen before going to the mic
                 if self._handle_inject(conn, npc, npc_slug, system_prompt, voice, speaker,
-                                       campaign_slug, after_id=summary_after_id):
+                                       campaign_slug, after_id=summary_after_id, session_id=session_id):
                     summary_text, summary_after_id, system_prompt = self._run_summarize(
                         conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
                         summary_text, summary_after_id, system_prompt,
@@ -508,7 +523,7 @@ class PipelineService:
                     continue
 
                 if self._handle_text_input(conn, npc, npc_slug, system_prompt, voice, speaker,
-                                           campaign_slug, after_id=summary_after_id):
+                                           campaign_slug, after_id=summary_after_id, session_id=session_id):
                     summary_text, summary_after_id, system_prompt = self._run_summarize(
                         conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
                         summary_text, summary_after_id, system_prompt,
@@ -516,7 +531,7 @@ class PipelineService:
                     continue
 
                 if self._handle_regen(conn, npc, npc_slug, system_prompt, voice, speaker,
-                                      campaign_slug, after_id=summary_after_id):
+                                      campaign_slug, after_id=summary_after_id, session_id=session_id):
                     continue
 
                 system_prompt = self._rebuild_prompt_if_dirty(
@@ -531,7 +546,7 @@ class PipelineService:
                             npc, campaign_context, world_entries, summary_text, system_prompt
                         )
                         if self._handle_inject(conn, npc, npc_slug, system_prompt, voice, speaker,
-                                               campaign_slug, after_id=summary_after_id):
+                                               campaign_slug, after_id=summary_after_id, session_id=session_id):
                             summary_text, summary_after_id, system_prompt = self._run_summarize(
                                 conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
                                 summary_text, summary_after_id, system_prompt,
@@ -539,7 +554,7 @@ class PipelineService:
                             self._emit("status", "ptt_ready")
                             continue
                         if self._handle_text_input(conn, npc, npc_slug, system_prompt, voice, speaker,
-                                                   campaign_slug, after_id=summary_after_id):
+                                                   campaign_slug, after_id=summary_after_id, session_id=session_id):
                             summary_text, summary_after_id, system_prompt = self._run_summarize(
                                 conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
                                 summary_text, summary_after_id, system_prompt,
@@ -547,7 +562,7 @@ class PipelineService:
                             self._emit("status", "ptt_ready")
                             continue
                         if self._handle_regen(conn, npc, npc_slug, system_prompt, voice, speaker,
-                                              campaign_slug, after_id=summary_after_id):
+                                              campaign_slug, after_id=summary_after_id, session_id=session_id):
                             self._emit("status", "ptt_ready")
                             continue
                         time.sleep(0.05)
@@ -606,8 +621,8 @@ class PipelineService:
                     self._emit("error", str(exc))
                     continue
 
-                save_message(conn, npc_slug, "user", user_text, campaign_slug=campaign_slug)
-                save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug)
+                save_message(conn, npc_slug, "user", user_text, campaign_slug=campaign_slug, session_id=session_id)
+                save_message(conn, npc_slug, "assistant", response, campaign_slug=campaign_slug, session_id=session_id)
 
                 summary_text, summary_after_id, system_prompt = self._run_summarize(
                     conn, npc_slug, campaign_slug, npc, campaign_context, world_entries,
@@ -634,4 +649,9 @@ class PipelineService:
                 self._flags_dirty = False
                 self._last_audio = None
             if conn:
+                if session_id:
+                    try:
+                        end_session(conn, session_id)
+                    except Exception:
+                        pass
                 conn.close()

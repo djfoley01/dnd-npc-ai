@@ -345,7 +345,8 @@ def init_db():
             role         TEXT,
             content      TEXT,
             timestamp    TEXT,
-            campaign_slug TEXT
+            campaign_slug TEXT,
+            session_id   INTEGER
         )
     """)
     conn.execute("""
@@ -358,11 +359,53 @@ def init_db():
             created_at        TEXT
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            npc_name         TEXT,
+            campaign_slug    TEXT,
+            npc_display_name TEXT,
+            started_at       TEXT,
+            ended_at         TEXT
+        )
+    """)
+    # Migrate: add session_id column to messages if it doesn't exist yet
+    existing = [r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
+    if "session_id" not in existing:
+        conn.execute("ALTER TABLE messages ADD COLUMN session_id INTEGER")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_messages_npc ON messages(npc_name, campaign_slug, id)"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id)"
+    )
     conn.commit()
     return conn
+
+
+def create_session(conn, npc_name: str, campaign_slug: str | None, npc_display_name: str) -> int:
+    """Insert a new session row and return its id."""
+    cur = conn.execute(
+        "INSERT INTO sessions (npc_name, campaign_slug, npc_display_name, started_at) VALUES (?, ?, ?, ?)",
+        (npc_name, campaign_slug, npc_display_name, datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def end_session(conn, session_id: int):
+    """Stamp the ended_at time on a session, or delete it if no messages were saved."""
+    count = conn.execute(
+        "SELECT COUNT(*) FROM messages WHERE session_id=?", (session_id,)
+    ).fetchone()[0]
+    if count == 0:
+        conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+    else:
+        conn.execute(
+            "UPDATE sessions SET ended_at=? WHERE id=?",
+            (datetime.now(timezone.utc).isoformat(), session_id),
+        )
+    conn.commit()
 
 
 def load_history(conn, npc_name, limit=10, campaign_slug=None, after_id=0, before_id=None):
@@ -385,11 +428,12 @@ def load_history(conn, npc_name, limit=10, campaign_slug=None, after_id=0, befor
     return [{"role": row[0], "content": row[1]} for row in reversed(rows)]
 
 
-def save_message(conn, npc_name, role, content, campaign_slug=None):
+def save_message(conn, npc_name, role, content, campaign_slug=None, session_id=None):
     """Persist a message to the database."""
     conn.execute(
-        "INSERT INTO messages (npc_name, role, content, timestamp, campaign_slug) VALUES (?, ?, ?, ?, ?)",
-        (npc_name, role, content, datetime.now(timezone.utc).isoformat(), campaign_slug),
+        "INSERT INTO messages (npc_name, role, content, timestamp, campaign_slug, session_id)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (npc_name, role, content, datetime.now(timezone.utc).isoformat(), campaign_slug, session_id),
     )
     conn.commit()
 

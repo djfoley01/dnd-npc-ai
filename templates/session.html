@@ -54,6 +54,7 @@
           <div id="vu-bar" style="height:100%;width:0%;background:var(--green);transition:width .08s linear;border-radius:4px"></div>
         </div>
         <span id="status-indicator" class="status-badge"></span>
+        <button id="export-transcript-btn" class="btn-sm" onclick="exportTranscript()" title="Export transcript">Export</button>
         <button id="clear-transcript-btn" class="btn-sm" onclick="clearTranscript()" title="Clear transcript">Clear</button>
       </div>
     </div>
@@ -337,6 +338,28 @@
   function clearTranscript() {
     transcript.innerHTML = '';
     transcriptActions.style.display = 'none';
+  }
+
+  // ── Export Transcript ──────────────────────────────────────────────────────
+  function exportTranscript() {
+    const rows = transcript.querySelectorAll('.message');
+    if (!rows.length) return;
+    const now = new Date();
+    const ts = now.toISOString().slice(0, 16).replace('T', ' ');
+    const npcLabel = activeNpc || 'NPC';
+    let md = `# Session Transcript — ${npcLabel}\n\n**Exported:** ${ts} UTC\n\n---\n\n`;
+    rows.forEach(row => {
+      const label = row.querySelector('.msg-label')?.textContent?.trim() || '';
+      const text  = row.querySelector('.msg-text')?.textContent?.trim()  || '';
+      if (label && text) md += `**${label}:** ${text}\n\n`;
+    });
+    const blob = new Blob([md], { type: 'text/markdown; charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    const slug = (npcLabel).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    a.download = `transcript-${slug}-${now.toISOString().slice(0,10)}.md`;
+    a.click();
+    URL.revokeObjectURL(a.href);
   }
 </script>
 {% endblock %}

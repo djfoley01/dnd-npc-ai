@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-scroll" style="padding:24px 32px;max-width:800px;margin:0 auto">
+
+  <div style="display:flex;align-items:center;gap:12px;margin-bottom:4px">
+    <a href="/sessions" style="color:var(--muted);text-decoration:none;font-size:.9rem">← History</a>
+  </div>
+
+  <div style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:24px">
+    <div>
+      <h2 style="margin:0 0 4px">{{ session.npc_display_name or session.npc_name }}</h2>
+      <div style="color:var(--muted);font-size:.85rem">
+        {{ session.campaign_name or session.campaign_slug or 'Unknown campaign' }}
+        &nbsp;·&nbsp;
+        {{ session.started_at[:16].replace('T', ' ') if session.started_at else '—' }} UTC
+        {% if session.ended_at %}
+          &nbsp;·&nbsp; {{ messages | length }} messages
+        {% endif %}
+      </div>
+    </div>
+    <a href="/api/sessions/{{ session.id }}/export" class="btn-sm" download>Export</a>
+  </div>
+
+  <div class="transcript-panel" style="border-radius:8px;overflow:hidden">
+    {% if messages %}
+      {% for msg in messages %}
+      <div class="message {{ 'player' if msg.role == 'user' else 'npc' }}">
+        <span class="msg-label">{{ 'Player' if msg.role == 'user' else (session.npc_display_name or session.npc_name) }}</span>
+        <span class="msg-text">{{ msg.content }}</span>
+        <span style="font-size:.75rem;color:var(--muted);margin-left:auto;white-space:nowrap">
+          {{ msg.timestamp[:16].replace('T', ' ') if msg.timestamp else '' }}
+        </span>
+      </div>
+      {% endfor %}
+    {% else %}
+      <p style="color:var(--muted);text-align:center;padding:32px">No messages in this session.</p>
+    {% endif %}
+  </div>
+
+</div>
+{% endblock %}

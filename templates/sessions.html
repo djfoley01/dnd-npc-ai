@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-scroll" style="padding:24px 32px;max-width:960px;margin:0 auto">
+
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;flex-wrap:wrap;gap:12px">
+    <h2 style="margin:0">Session History</h2>
+    <form method="get" action="/sessions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select name="campaign" onchange="this.form.submit()" style="min-width:140px">
+        <option value="">All campaigns</option>
+        {% for c in campaigns %}
+          <option value="{{ c.slug }}" {% if filter_campaign == c.slug %}selected{% endif %}>{{ c.name }}</option>
+        {% endfor %}
+      </select>
+      <select name="npc" onchange="this.form.submit()" style="min-width:140px">
+        <option value="">All NPCs</option>
+        {% for n in npc_names %}
+          <option value="{{ n.slug }}" {% if filter_npc == n.slug %}selected{% endif %}>{{ n.name }}</option>
+        {% endfor %}
+      </select>
+      {% if filter_campaign or filter_npc %}
+        <a href="/sessions" class="btn-sm">Clear</a>
+      {% endif %}
+    </form>
+  </div>
+
+  {% if sessions %}
+  <table class="history-table" style="width:100%">
+    <thead>
+      <tr>
+        <th>NPC</th>
+        <th>Campaign</th>
+        <th>Date</th>
+        <th>Duration</th>
+        <th style="text-align:center">Messages</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in sessions %}
+      <tr>
+        <td><strong>{{ s.npc_display_name or s.npc_name }}</strong></td>
+        <td>{{ s.campaign_name or s.campaign_slug or '—' }}</td>
+        <td style="white-space:nowrap">{{ s.started_at[:16].replace('T', ' ') if s.started_at else '—' }} UTC</td>
+        <td style="white-space:nowrap;color:var(--muted);font-size:.85rem">{{ s.duration or '—' }}</td>
+        <td style="text-align:center">{{ s.message_count }}</td>
+        <td style="text-align:right;white-space:nowrap">
+          <a href="/sessions/{{ s.id }}" class="btn-sm">View</a>
+          <a href="/api/sessions/{{ s.id }}/export" class="btn-sm" download>Export</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:var(--muted);text-align:center;margin-top:48px">
+    No sessions recorded yet. Start a session to begin building history.
+  </p>
+  {% endif %}
+
+</div>
+{% endblock %}

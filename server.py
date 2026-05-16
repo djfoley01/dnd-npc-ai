@@ -99,12 +99,26 @@ def ensure_tables(conn: sqlite3.Connection):
     for table, col, definition in [
         ("world_entries", "campaign_id", "INTEGER"),
         ("messages", "campaign_slug", "TEXT"),
+        ("messages", "session_id", "INTEGER"),
     ]:
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
         if col not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {definition}")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            npc_name         TEXT,
+            campaign_slug    TEXT,
+            npc_display_name TEXT,
+            started_at       TEXT,
+            ended_at         TEXT
+        )
+    """)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_messages_npc ON messages(npc_name, campaign_slug, id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id)"
     )
     conn.commit()
 
@@ -755,6 +769,10 @@ async def delete_npc(slug: str):
         "DELETE FROM npc_summaries WHERE npc_name=? AND campaign_slug=?",
         (safe_slug, active["slug"]),
     )
+    conn.execute(
+        "DELETE FROM sessions WHERE npc_name=? AND campaign_slug=?",
+        (safe_slug, active["slug"]),
+    )
     conn.commit()
     conn.close()
     if path.exists():
@@ -1057,6 +1075,7 @@ async def delete_campaign(slug: str):
     conn.execute("DELETE FROM world_entries WHERE campaign_id=?", (campaign["id"],))
     conn.execute("DELETE FROM messages WHERE campaign_slug=?", (slug,))
     conn.execute("DELETE FROM npc_summaries WHERE campaign_slug=?", (slug,))
+    conn.execute("DELETE FROM sessions WHERE campaign_slug=?", (slug,))
     conn.execute("DELETE FROM campaigns WHERE slug=?", (slug,))
     active_row = conn.execute("SELECT value FROM campaign_settings WHERE key='active_campaign'").fetchone()
     if active_row and active_row[0] == slug:
@@ -1342,6 +1361,7 @@ async def reset_db():
     conn = get_db()
     conn.execute("DELETE FROM messages")
     conn.execute("DELETE FROM npc_summaries")
+    conn.execute("DELETE FROM sessions")
     conn.execute("DELETE FROM world_entries")
     conn.execute("DELETE FROM campaigns")
     conn.execute("DELETE FROM campaign_settings")
@@ -1911,8 +1931,155 @@ async def clear_npc_history(slug: str):
         "DELETE FROM npc_summaries WHERE npc_name=? AND campaign_slug=?",
         (safe_slug, active["slug"]),
     )
+    conn.execute(
+        "DELETE FROM sessions WHERE npc_name=? AND campaign_slug=?",
+        (safe_slug, active["slug"]),
+    )
     conn.commit()
     conn.close()
     response = Response(status_code=200)
     response.headers["HX-Redirect"] = f"/npcs/{safe_slug}/history"
     return response
+
+
+# ─── Session History ────────────────────────────────────────────────────────────
+
+@app.get("/sessions", response_class=HTMLResponse)
+async def sessions_list_page(request: Request, campaign: str = "", npc: str = ""):
+    conn = get_db()
+    active = _active_campaign(conn)
+    # Build filter clause
+    filters, params = [], []
+    camp_filter = campaign or (active["slug"] if active else "")
+    if camp_filter:
+        filters.append("s.campaign_slug=?")
+        params.append(camp_filter)
+    if npc:
+        filters.append("s.npc_name=?")
+        params.append(npc)
+    where = ("WHERE " + " AND ".join(filters)) if filters else ""
+    def _fmt_duration(started_at, ended_at):
+        if not started_at or not ended_at:
+            return None
+        try:
+            from datetime import datetime as _dt
+            s = _dt.fromisoformat(started_at.replace("Z", "+00:00"))
+            e = _dt.fromisoformat(ended_at.replace("Z", "+00:00"))
+            secs = int((e - s).total_seconds())
+            if secs < 60:
+                return f"{secs}s"
+            mins = secs // 60
+            if mins < 60:
+                return f"{mins}m {secs % 60}s"
+            return f"{mins // 60}h {mins % 60}m"
+        except Exception:
+            return None
+
+    sessions = [dict(r) for r in conn.execute(
+        f"""SELECT s.id, s.npc_name, s.campaign_slug, s.npc_display_name,
+                   s.started_at, s.ended_at,
+                   COUNT(m.id) AS message_count,
+                   c.name AS campaign_name
+            FROM sessions s
+            LEFT JOIN messages m ON m.session_id = s.id
+            LEFT JOIN campaigns c ON c.slug = s.campaign_slug
+            {where}
+            GROUP BY s.id
+            ORDER BY s.started_at DESC""",
+        params,
+    ).fetchall()]
+    for s in sessions:
+        s["duration"] = _fmt_duration(s.get("started_at"), s.get("ended_at"))
+    # Populate NPCs list for filter dropdown — use the selected campaign filter if set
+    npc_names = []
+    npc_source_slug = camp_filter or (active["slug"] if active else None)
+    if npc_source_slug:
+        npc_dir = NPC_PROFILES_DIR / npc_source_slug
+        if npc_dir.exists():
+            for p in npc_dir.glob("*.json"):
+                try:
+                    with open(p) as f:
+                        d = json.load(f)
+                    npc_names.append({"slug": p.stem, "name": d.get("name", p.stem)})
+                except Exception:
+                    npc_names.append({"slug": p.stem, "name": p.stem})
+    campaigns = [dict(c) for c in conn.execute("SELECT name, slug FROM campaigns ORDER BY name").fetchall()]
+    conn.close()
+    return t(request, "sessions.html", {
+        "sessions": sessions,
+        "active_campaign": dict(active) if active else None,
+        "campaigns": campaigns,
+        "npc_names": npc_names,
+        "filter_campaign": camp_filter,
+        "filter_npc": npc,
+    })
+
+
+@app.get("/sessions/{session_id}", response_class=HTMLResponse)
+async def session_view_page(request: Request, session_id: int):
+    conn = get_db()
+    session = conn.execute(
+        """SELECT s.*, c.name AS campaign_name
+           FROM sessions s LEFT JOIN campaigns c ON c.slug = s.campaign_slug
+           WHERE s.id=?""",
+        (session_id,),
+    ).fetchone()
+    if not session:
+        conn.close()
+        raise HTTPException(404)
+    session = dict(session)
+    messages = [dict(r) for r in conn.execute(
+        "SELECT role, content, timestamp FROM messages WHERE session_id=? ORDER BY id",
+        (session_id,),
+    ).fetchall()]
+    conn.close()
+    return t(request, "session_view.html", {"session": session, "messages": messages})
+
+
+@app.get("/api/sessions/{session_id}/export")
+async def export_session(session_id: int):
+    conn = get_db()
+    session = conn.execute(
+        """SELECT s.*, c.name AS campaign_name
+           FROM sessions s LEFT JOIN campaigns c ON c.slug = s.campaign_slug
+           WHERE s.id=?""",
+        (session_id,),
+    ).fetchone()
+    if not session:
+        conn.close()
+        raise HTTPException(404)
+    session = dict(session)
+    messages = [dict(r) for r in conn.execute(
+        "SELECT role, content, timestamp FROM messages WHERE session_id=? ORDER BY id",
+        (session_id,),
+    ).fetchall()]
+    conn.close()
+
+    npc_name = session.get("npc_display_name") or session.get("npc_name") or "NPC"
+    started = (session.get("started_at") or "")[:16].replace("T", " ")
+    lines = [
+        f"# Session — {npc_name}",
+        f"",
+        f"**Campaign:** {session.get('campaign_name') or session.get('campaign_slug', '')}  ",
+        f"**Date:** {started} UTC  ",
+        f"**Messages:** {len(messages)}",
+        f"",
+        "---",
+        "",
+        "## Transcript",
+        "",
+    ]
+    for msg in messages:
+        ts = (msg["timestamp"] or "")[:16].replace("T", " ")
+        speaker = "Player" if msg["role"] == "user" else npc_name
+        lines.append(f"**{speaker}** _{ts}_")
+        lines.append(msg["content"])
+        lines.append("")
+
+    content = "\n".join(lines)
+    filename = f"session-{session_id}-{session.get('npc_name', 'npc')}.md"
+    return Response(
+        content=content,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
