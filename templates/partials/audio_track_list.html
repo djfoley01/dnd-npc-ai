@@ -1,0 +1,15 @@
+<ul id="audio-track-list" style="list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:6px">
+  {% for track in tracks %}
+  <li style="display:flex;align-items:center;gap:8px;background:var(--surface2);padding:6px 10px;border-radius:6px">
+    <span style="flex:1;font-size:.9rem">{{ track.label }}</span>
+    <span style="font-size:.75rem;color:var(--muted)">{{ track.filename }}</span>
+    <button class="btn-sm btn-danger"
+            hx-delete="/api/campaigns/{{ campaign_slug }}/audio/{{ track.filename }}"
+            hx-target="#audio-track-list"
+            hx-swap="outerHTML"
+            hx-confirm="Delete '{{ track.label }}'?">✕</button>
+  </li>
+  {% else %}
+  <li style="color:var(--muted);font-size:.85rem;padding:4px 0">No audio tracks yet.</li>
+  {% endfor %}
+</ul>

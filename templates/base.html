@@ -21,6 +21,7 @@
       <a href="/npcs" class="{{ 'active' if request.url.path == '/npcs' else '' }}">NPCs</a>
       <a href="/campaigns" class="{{ 'active' if request.url.path.startswith('/campaigns') else '' }}">Campaigns</a>
       <a href="/sessions" class="{{ 'active' if request.url.path.startswith('/sessions') else '' }}">History</a>
+      <a href="/audio" class="{{ 'active' if request.url.path.startswith('/audio') else '' }}">Audio</a>
       <a href="/faq" class="{{ 'active' if request.url.path == '/faq' else '' }}">FAQ</a>
     </div>
     <a href="/settings" class="nav-cog {{ 'active' if request.url.path == '/settings' else '' }}" title="Settings">

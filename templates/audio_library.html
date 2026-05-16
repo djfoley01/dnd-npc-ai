@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-scroll" style="padding:24px 32px;max-width:960px;margin:0 auto">
+
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;flex-wrap:wrap;gap:12px">
+    <h2 style="margin:0">Audio Library</h2>
+    <form style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"
+          hx-post="/api/audio"
+          hx-target="#audio-library-list"
+          hx-swap="outerHTML"
+          hx-encoding="multipart/form-data"
+          hx-on::after-request="this.reset()">
+      <input type="file" name="file" accept=".mp3,.ogg,.wav,.m4a,.flac" required style="min-width:200px">
+      <button type="submit">Upload Track</button>
+    </form>
+  </div>
+
+  <p class="hint" style="margin-bottom:16px">
+    Upload tracks once and assign them to any campaign. Tracks assigned to the active campaign appear in the session sidebar.
+    Looking for audio? <a href="https://tabletopaudio.com/" target="_blank" rel="noopener">Tabletop Audio</a> has free ambient loops made specifically for TTRPGs.
+  </p>
+
+  {% include "partials/audio_library_list.html" %}
+
+</div>
+
+<script>
+  function assignAudio(audioId, sel) {
+    const slug = sel.value;
+    if (!slug) return;
+    sel.value = '';
+    fetch(`/api/audio/${audioId}/assign/${encodeURIComponent(slug)}`, { method: 'POST' })
+      .then(r => r.text())
+      .then(html => {
+        document.getElementById('audio-library-list').outerHTML = html;
+        htmx.process(document.getElementById('audio-library-list'));
+      })
+      .catch(() => {});
+  }
+</script>
+{% endblock %}

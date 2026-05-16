@@ -1,0 +1,56 @@
+<div id="audio-library-list">
+  {% if files %}
+  <table class="history-table" style="width:100%">
+    <thead>
+      <tr>
+        <th>Track</th>
+        <th>File</th>
+        <th>Campaigns</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for f in files %}
+      <tr id="audio-row-{{ f.id }}">
+        <td><strong>{{ f.label }}</strong></td>
+        <td style="color:var(--muted);font-size:.8rem">{{ f.filename }}</td>
+        <td>
+          <div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center">
+            {% for c in campaigns %}
+              {% if c.slug in f.assigned_slugs %}
+                <span class="active-badge" style="font-size:.7rem;display:inline-flex;align-items:center;gap:4px">
+                  {{ c.name }}
+                  <button style="background:none;border:none;cursor:pointer;padding:0;line-height:1;color:inherit;font-size:.9em"
+                          title="Remove from {{ c.name }}"
+                          hx-delete="/api/audio/{{ f.id }}/assign/{{ c.slug }}"
+                          hx-target="#audio-library-list"
+                          hx-swap="outerHTML">✕</button>
+                </span>
+              {% endif %}
+            {% endfor %}
+            <select style="font-size:.8rem;padding:2px 4px"
+                    onchange="assignAudio({{ f.id }}, this)">
+              <option value="">+ Add to campaign…</option>
+              {% for c in campaigns %}
+                {% if c.slug not in f.assigned_slugs %}
+                  <option value="{{ c.slug }}">{{ c.name }}</option>
+                {% endif %}
+              {% endfor %}
+            </select>
+          </div>
+        </td>
+        <td style="text-align:right">
+          <button class="btn-sm btn-danger"
+                  hx-delete="/api/audio/{{ f.id }}"
+                  hx-target="#audio-library-list"
+                  hx-swap="outerHTML"
+                  hx-confirm="Delete '{{ f.label }}' from the library? This removes it from all campaigns.">✕ Delete</button>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p style="color:var(--muted);font-size:.9rem;padding:8px 0">No audio files uploaded yet.</p>
+  {% endif %}
+</div>

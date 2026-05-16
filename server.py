@@ -40,6 +40,7 @@ from pipeline import (
 from pipeline_service import PipelineService
 
 _HERE = Path(__file__).parent
+_GLOBAL_AUDIO_DIR = NPC_PROFILES_DIR / "_global_audio"
 
 active_connections: set[WebSocket] = set()
 pipeline_service = PipelineService()
@@ -112,6 +113,22 @@ def ensure_tables(conn: sqlite3.Connection):
             npc_display_name TEXT,
             started_at       TEXT,
             ended_at         TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS audio_files (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            filename    TEXT UNIQUE NOT NULL,
+            label       TEXT NOT NULL,
+            size        INTEGER,
+            uploaded_at TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS campaign_audio (
+            campaign_slug TEXT NOT NULL,
+            audio_id      INTEGER NOT NULL,
+            PRIMARY KEY (campaign_slug, audio_id)
         )
     """)
     conn.execute(
@@ -297,6 +314,36 @@ def _npc_dir(campaign_slug: str) -> Path:
     return d
 
 
+_AUDIO_EXTS = (".mp3", ".ogg", ".wav", ".m4a", ".flac")
+_AUDIO_MAGIC: dict[str, list[tuple[int, bytes]]] = {
+    ".mp3":  [(0, b"ID3"), (0, b"\xff\xfb"), (0, b"\xff\xf3"), (0, b"\xff\xf2")],
+    ".ogg":  [(0, b"OggS")],
+    ".wav":  [(0, b"RIFF")],
+    ".m4a":  [(4, b"ftyp")],
+    ".flac": [(0, b"fLaC")],
+}
+_AUDIO_MEDIA = {
+    ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".wav": "audio/wav",
+    ".m4a": "audio/mp4", ".flac": "audio/flac",
+}
+MAX_AUDIO_BYTES = 50 * 1024 * 1024  # 50 MB
+
+
+def _check_audio_magic(content: bytes, ext: str) -> bool:
+    checks = _AUDIO_MAGIC.get(ext, [])
+    if not checks:
+        return False
+    return any(content[off: off + len(magic)] == magic for off, magic in checks)
+
+
+def _safe_audio_filename(raw: str) -> str:
+    """Sanitize an audio filename, preserving its extension."""
+    p = Path(raw)
+    ext = p.suffix.lower()
+    stem = re.sub(r"[^a-z0-9_\-]", "_", p.stem.lower()).strip("_") or "track"
+    return f"{stem}{ext}"
+
+
 _PORTRAIT_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 
 _PORTRAIT_MAGIC: dict[str, list[tuple[int, bytes]]] = {
@@ -380,6 +427,7 @@ async def lifespan(app: FastAPI):
     MEMORY_DB.parent.mkdir(parents=True, exist_ok=True)
     NPC_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
     VOICES_DIR.mkdir(parents=True, exist_ok=True)
+    _GLOBAL_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
     conn = get_db()
     ensure_tables(conn)
     _migrate(conn)
@@ -1076,6 +1124,7 @@ async def delete_campaign(slug: str):
     conn.execute("DELETE FROM messages WHERE campaign_slug=?", (slug,))
     conn.execute("DELETE FROM npc_summaries WHERE campaign_slug=?", (slug,))
     conn.execute("DELETE FROM sessions WHERE campaign_slug=?", (slug,))
+    conn.execute("DELETE FROM campaign_audio WHERE campaign_slug=?", (slug,))
     conn.execute("DELETE FROM campaigns WHERE slug=?", (slug,))
     active_row = conn.execute("SELECT value FROM campaign_settings WHERE key='active_campaign'").fetchone()
     if active_row and active_row[0] == slug:
@@ -1161,6 +1210,171 @@ async def delete_world_entry(entry_id: int):
     conn.commit()
     conn.close()
     return Response(status_code=200)
+
+
+# ─── Ambient Audio API ─────────────────────────────────────────────────────────
+
+def _all_audio_files(conn) -> list[dict]:
+    return [dict(r) for r in conn.execute(
+        "SELECT id, filename, label, size, uploaded_at FROM audio_files ORDER BY label"
+    ).fetchall()]
+
+
+def _campaign_audio_ids(conn, campaign_slug: str) -> set[int]:
+    return {r[0] for r in conn.execute(
+        "SELECT audio_id FROM campaign_audio WHERE campaign_slug=?", (campaign_slug,)
+    ).fetchall()}
+
+
+def _campaign_audio_tracks(conn, campaign_slug: str) -> list[dict]:
+    """Return audio files assigned to a campaign, with playback URL."""
+    return [dict(r) for r in conn.execute(
+        """SELECT af.id, af.filename, af.label FROM audio_files af
+           JOIN campaign_audio ca ON ca.audio_id = af.id
+           WHERE ca.campaign_slug = ? ORDER BY af.label""",
+        (campaign_slug,),
+    ).fetchall()]
+
+
+# ── Global library ──
+
+@app.get("/audio", response_class=HTMLResponse)
+async def audio_library_page(request: Request):
+    conn = get_db()
+    files = _all_audio_files(conn)
+    campaigns = [dict(c) for c in conn.execute("SELECT name, slug FROM campaigns ORDER BY name").fetchall()]
+    # For each file, include which campaigns it's assigned to
+    for f in files:
+        assigned = [r[0] for r in conn.execute(
+            "SELECT campaign_slug FROM campaign_audio WHERE audio_id=?", (f["id"],)
+        ).fetchall()]
+        f["assigned_slugs"] = assigned
+    conn.close()
+    return t(request, "audio_library.html", {"files": files, "campaigns": campaigns})
+
+
+@app.post("/api/audio", response_class=HTMLResponse)
+async def upload_audio(request: Request, file: UploadFile = File(...)):
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in _AUDIO_EXTS:
+        return _err("Unsupported format — use MP3, OGG, WAV, M4A, or FLAC")
+    content = await file.read(MAX_AUDIO_BYTES + 1)
+    if len(content) == 0:
+        return _err("File is empty")
+    if len(content) > MAX_AUDIO_BYTES:
+        return _err("File too large (max 50 MB)")
+    if not _check_audio_magic(content, ext):
+        return _err("File content does not match the declared audio type")
+    safe_name = _safe_audio_filename(file.filename or f"track{ext}")
+    dest = _GLOBAL_AUDIO_DIR / safe_name
+    dest.write_bytes(content)
+    label = Path(safe_name).stem.replace("_", " ").title()
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO audio_files (filename, label, size, uploaded_at) VALUES (?, ?, ?, ?)"
+        " ON CONFLICT(filename) DO UPDATE SET size=excluded.size, uploaded_at=excluded.uploaded_at",
+        (safe_name, label, len(content), datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+    files = _all_audio_files(conn)
+    campaigns = [dict(c) for c in conn.execute("SELECT name, slug FROM campaigns ORDER BY name").fetchall()]
+    for f in files:
+        f["assigned_slugs"] = [r[0] for r in conn.execute(
+            "SELECT campaign_slug FROM campaign_audio WHERE audio_id=?", (f["id"],)
+        ).fetchall()]
+    conn.close()
+    return t(request, "partials/audio_library_list.html", {"files": files, "campaigns": campaigns})
+
+
+@app.delete("/api/audio/{audio_id}", response_class=HTMLResponse)
+async def delete_audio(request: Request, audio_id: int):
+    conn = get_db()
+    row = conn.execute("SELECT filename FROM audio_files WHERE id=?", (audio_id,)).fetchone()
+    if row:
+        target = (_GLOBAL_AUDIO_DIR / row[0]).resolve()
+        if str(target).startswith(str(_GLOBAL_AUDIO_DIR.resolve()) + os.sep) and target.exists():
+            target.unlink()
+        conn.execute("DELETE FROM campaign_audio WHERE audio_id=?", (audio_id,))
+        conn.execute("DELETE FROM audio_files WHERE id=?", (audio_id,))
+        conn.commit()
+    files = _all_audio_files(conn)
+    campaigns = [dict(c) for c in conn.execute("SELECT name, slug FROM campaigns ORDER BY name").fetchall()]
+    for f in files:
+        f["assigned_slugs"] = [r[0] for r in conn.execute(
+            "SELECT campaign_slug FROM campaign_audio WHERE audio_id=?", (f["id"],)
+        ).fetchall()]
+    conn.close()
+    return t(request, "partials/audio_library_list.html", {"files": files, "campaigns": campaigns})
+
+
+@app.get("/api/audio/{audio_id}/file")
+async def serve_audio(audio_id: int):
+    conn = get_db()
+    row = conn.execute("SELECT filename FROM audio_files WHERE id=?", (audio_id,)).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(404)
+    target = (_GLOBAL_AUDIO_DIR / row[0]).resolve()
+    if not str(target).startswith(str(_GLOBAL_AUDIO_DIR.resolve()) + os.sep) or not target.exists():
+        raise HTTPException(404)
+    return FileResponse(
+        str(target),
+        media_type=_AUDIO_MEDIA.get(target.suffix.lower(), "audio/mpeg"),
+        headers={"Accept-Ranges": "bytes", "Cache-Control": "no-cache"},
+    )
+
+
+# ── Campaign assignment ──
+
+@app.post("/api/audio/{audio_id}/assign/{campaign_slug}", response_class=HTMLResponse)
+async def assign_audio(request: Request, audio_id: int, campaign_slug: str):
+    conn = get_db()
+    if not conn.execute("SELECT 1 FROM audio_files WHERE id=?", (audio_id,)).fetchone():
+        conn.close(); raise HTTPException(404)
+    if not conn.execute("SELECT 1 FROM campaigns WHERE slug=?", (campaign_slug,)).fetchone():
+        conn.close(); raise HTTPException(404)
+    conn.execute(
+        "INSERT OR IGNORE INTO campaign_audio (campaign_slug, audio_id) VALUES (?, ?)",
+        (campaign_slug, audio_id),
+    )
+    conn.commit()
+    files = _all_audio_files(conn)
+    campaigns = [dict(c) for c in conn.execute("SELECT name, slug FROM campaigns ORDER BY name").fetchall()]
+    for f in files:
+        f["assigned_slugs"] = [r[0] for r in conn.execute(
+            "SELECT campaign_slug FROM campaign_audio WHERE audio_id=?", (f["id"],)
+        ).fetchall()]
+    conn.close()
+    return t(request, "partials/audio_library_list.html", {"files": files, "campaigns": campaigns})
+
+
+@app.delete("/api/audio/{audio_id}/assign/{campaign_slug}", response_class=HTMLResponse)
+async def unassign_audio(request: Request, audio_id: int, campaign_slug: str):
+    conn = get_db()
+    conn.execute(
+        "DELETE FROM campaign_audio WHERE audio_id=? AND campaign_slug=?",
+        (audio_id, campaign_slug),
+    )
+    conn.commit()
+    files = _all_audio_files(conn)
+    campaigns = [dict(c) for c in conn.execute("SELECT name, slug FROM campaigns ORDER BY name").fetchall()]
+    for f in files:
+        f["assigned_slugs"] = [r[0] for r in conn.execute(
+            "SELECT campaign_slug FROM campaign_audio WHERE audio_id=?", (f["id"],)
+        ).fetchall()]
+    conn.close()
+    return t(request, "partials/audio_library_list.html", {"files": files, "campaigns": campaigns})
+
+
+# ── Session audio (used by session sidebar JS) ──
+
+@app.get("/api/campaigns/{slug}/audio")
+async def list_campaign_audio(slug: str):
+    conn = get_db()
+    tracks = _campaign_audio_tracks(conn, slug)
+    conn.close()
+    return {"tracks": tracks}
+
 
 
 # ─── Settings API ──────────────────────────────────────────────────────────────
@@ -1365,6 +1579,7 @@ async def reset_db():
     conn.execute("DELETE FROM world_entries")
     conn.execute("DELETE FROM campaigns")
     conn.execute("DELETE FROM campaign_settings")
+    conn.execute("DELETE FROM campaign_audio")
     conn.commit()
     conn.close()
     if NPC_PROFILES_DIR.exists():

@@ -20,6 +20,23 @@
       </div>
     </div>
 
+    <div class="inject-panel" id="ambient-panel">
+      <h3>Ambient Audio</h3>
+      <div style="display:flex;gap:6px;align-items:center;margin-bottom:8px">
+        <select id="ambient-track" style="flex:1;min-width:0" onchange="ambientTrackChanged()">
+          <option value="">— no track —</option>
+        </select>
+        <button id="ambient-btn" onclick="ambientToggle()" disabled>▶</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <span style="font-size:.8rem;color:var(--muted)">🔇</span>
+        <input type="range" id="ambient-volume" min="0" max="100" step="5" value="50"
+               style="flex:1" oninput="ambientVolumeChange(this.value)">
+        <span style="font-size:.8rem;color:var(--muted)">🔊</span>
+        <span id="ambient-vol-pct" style="font-size:.8rem;color:var(--muted);min-width:32px;text-align:right">50%</span>
+      </div>
+    </div>
+
     <div class="inject-panel">
       <h3>DM Inject</h3>
       <p class="hint">Send a private note mid-conversation. The NPC incorporates it naturally.</p>
@@ -76,6 +93,7 @@
 <script>
   let activeNpc = {{ active_npc | tojson }};
   let activeNpcSlug = null;
+  const activeCampaignSlug = {{ active_campaign_slug | tojson }};
   // VU full-scale = 8× the silence threshold so the meter fills meaningfully at speech level
   const vuScale = {{ silence_threshold }} * 8;
 
@@ -361,5 +379,74 @@
     a.click();
     URL.revokeObjectURL(a.href);
   }
+
+  // ── Ambient Audio ──────────────────────────────────────────────────────────
+  let _ambientAudio = null;
+  let _ambientPlaying = false;
+
+  function _ambientBtn() { return document.getElementById('ambient-btn'); }
+
+  function ambientLoadTracks() {
+    if (!activeCampaignSlug) return;
+    fetch(`/api/campaigns/${encodeURIComponent(activeCampaignSlug)}/audio`)
+      .then(r => r.ok ? r.json() : null)
+      .then(data => {
+        if (!data) return;
+        const sel = document.getElementById('ambient-track');
+        const prev = sel.value;
+        // Keep existing options beyond the placeholder
+        while (sel.options.length > 1) sel.remove(1);
+        data.tracks.forEach(t => {
+          const opt = document.createElement('option');
+          opt.value = t.id;
+          opt.textContent = t.label;
+          sel.appendChild(opt);
+        });
+        if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+        _ambientBtn().disabled = sel.options.length <= 1;
+      })
+      .catch(() => {});
+  }
+
+  function ambientTrackChanged() {
+    if (_ambientPlaying) ambientStop();
+  }
+
+  function ambientToggle() {
+    if (_ambientPlaying) ambientStop(); else ambientPlay();
+  }
+
+  function ambientPlay() {
+    const sel = document.getElementById('ambient-track');
+    if (!sel.value) return;
+    if (_ambientAudio) { _ambientAudio.pause(); _ambientAudio = null; }
+    const url = `/api/audio/${encodeURIComponent(sel.value)}/file`;
+    _ambientAudio = new Audio(url);
+    _ambientAudio.loop = true;
+    _ambientAudio.volume = parseFloat(document.getElementById('ambient-volume').value) / 100;
+    _ambientAudio.play().catch(() => {});
+    _ambientAudio.onended = () => { _ambientPlaying = false; _syncAmbientBtn(); };
+    _ambientPlaying = true;
+    _syncAmbientBtn();
+  }
+
+  function ambientStop() {
+    if (_ambientAudio) { _ambientAudio.pause(); _ambientAudio.currentTime = 0; }
+    _ambientPlaying = false;
+    _syncAmbientBtn();
+  }
+
+  function ambientVolumeChange(val) {
+    document.getElementById('ambient-vol-pct').textContent = val + '%';
+    if (_ambientAudio) _ambientAudio.volume = parseFloat(val) / 100;
+  }
+
+  function _syncAmbientBtn() {
+    const btn = _ambientBtn();
+    btn.textContent = _ambientPlaying ? '■' : '▶';
+    btn.title = _ambientPlaying ? 'Stop' : 'Play';
+  }
+
+  ambientLoadTracks();
 </script>
 {% endblock %}
